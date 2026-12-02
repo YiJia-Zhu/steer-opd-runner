@@ -1,0 +1,114 @@
+--- a/src/steer_opd/training/benchmarks.py
++++ b/src/steer_opd/training/benchmarks.py
+@@ -11,14 +11,12 @@
+     records=[];sources={};counts={}
+     for name,relative,key,expected in [
+         ('MATH-500','MATH-500/test.jsonl','problem',500),
+-        ('AIME2025','AIME2025/aime2025-I.jsonl','question',15),
+-        ('AIME2025','AIME2025/aime2025-II.jsonl','question',15),
+     ]:
+         path=ROOT/'assets/datasets'/relative
+         rows=[json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+         if len(rows)!=expected:raise ValueError(f'Incomplete benchmark: {relative}')
+         sources[str(path.relative_to(ROOT))]=file_sha256(path)
+-        for i,row in enumerate(rows):
++        for i,row in enumerate(rows[:30]):
+             question=row[key];answer=str(row['answer']).strip()
+             if not question or not answer:raise ValueError('Missing benchmark question or gold answer')
+             if ' '.join(question.split()) in seen:
+@@ -30,6 +28,7 @@
+                 'extra_info':{'question_id':qid,'question':question,'split':'benchmark','benchmark':name}})
+             counts[name]=counts.get(name,0)+1
+-    if len({r['extra_info']['question'] for r in records})!=530:raise ValueError('Duplicate benchmark questions')
++    if len({r['extra_info']['question'] for r in records})!=30:raise ValueError('Duplicate benchmark questions')
+     return records,{'counts':counts,'sources':sources,'samples_per_question':1,
++                    'selection':'first_30_in_file_order',
+                     'metric':'single_sample_accuracy','grader':'pinned_verl.math_verify',
+                     'exact_question_overlap_with_sv_questions':0,'sv_question_count':len(training_questions),
+--- a/src/steer_opd/training/verl_plan.py
++++ b/src/steer_opd/training/verl_plan.py
+@@ -44,5 +44,5 @@
+     train_batch_size: int = 32
+-    total_steps: int = 64
+-    learning_rate: float = 1e-6
++    total_steps: int = 2
++    learning_rate: float = 1e-5
+     micro_batch_size: int = 1
+     max_response_length: int = DEFAULT_MAX_GENERATION_LENGTH
+@@ -174,3 +174,7 @@
+     plan['rethinking_defaults']=provenance()
++    plan['rethinking_defaults']['adaptations'].update(
++        training_budget='Two updates with 32 questions and four responses per question. Evaluate the bare student on MATH-500 rows 0 through 29 at step 2.',
++        checkpoint_retention='Save the model and resume state at step 2.',
++        learning_rate=f'Quick OPD uses {settings.learning_rate:g}.')
+     if settings.gpu_profile in MIXED_GPU_PROFILES:
+         adaptations = plan['rethinking_defaults']['adaptations']
+@@ -280,5 +284,5 @@
+             'data.val_files':[str(root/'data/benchmarks.parquet')],
+             'data.validation_shuffle':False,
+-            'trainer.val_before_train':True,'trainer.test_freq':s['evaluation_freq'],
++            'trainer.val_before_train':False,'trainer.test_freq':s['evaluation_freq'],
+             'actor_rollout_ref.rollout.val_kwargs.n':1,
+             'actor_rollout_ref.rollout.val_kwargs.do_sample':True,
+--- a/src/steer_opd/training/verl_entry.py
++++ b/src/steer_opd/training/verl_entry.py
+@@ -126,17 +126,18 @@
+     if not path.is_file():
+         return
+     frozen = read_json(path)
++    if frozen.get('run_purpose') != 'quick_training':
++        raise ValueError('Use a new quick run name for this experiment')
+     suffix = Path('src/steer_opd/training/verl_entry.py')
+     entries = [name for name in frozen['implementation_sha256'] if Path(name).parts[-4:] == suffix.parts]
+     if len(entries) != 1:
+         raise ValueError('Prepared plan must identify one training entry point')
+     entry = (ROOT / entries[0]).resolve()
+     if entry == Path(__file__).resolve():
+         return
+     src = entry.parents[2]
+-    if src != ROOT/'src' and not (src.name == 'src' and src.parent.parent in
+-                                  (ROOT/'.runtime/training', ROOT/'.runtime/baselines')):
+-        raise ValueError('Unrecognized frozen training source')
++    if src.name != 'src' or src.parent.parent != ROOT/'.runtime/quick_opd':
++        raise ValueError('Unrecognized frozen quick training source')
+     if (frozen['binding'] != digest({k:v for k,v in frozen.items() if k != 'binding'})
+             or hashlib.sha256(entry.read_bytes()).hexdigest() != frozen['implementation_sha256'][entries[0]]):
+         raise ValueError('Frozen training plan or entry point changed')
+@@ -200,3 +200,3 @@
+     validate_plan(plan);s=plan['settings']
+-    if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
++    if (plan.get('run_purpose')!='quick_training' or s['total_steps']!=2
+             or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
+@@ -259,4 +259,4 @@
+-    parser.add_argument('--evaluation-freq',type=int,default=16,help='Evaluate the bare student every N updates and at the final step')
+-    parser.add_argument('--save-freq',type=int,default=16,help='Archive model weights every N updates and at the final step')
+-    from steer_opd.training.checkpoint_policy import CHECKPOINT_POLICIES
+-    parser.add_argument('--checkpoint-retention',choices=CHECKPOINT_POLICIES,default=VerlSettings.checkpoint_retention,
++    parser.add_argument('--evaluation-freq',type=int,default=2,help='Quick evaluates the bare student at step 2')
++    parser.add_argument('--save-freq',type=int,default=2,help='Checkpoint interval; quick also saves at its final step')
++    from steer_opd.training.checkpoint_policy import ALL_MODELS_LATEST_STATE,CHECKPOINT_POLICIES
++    parser.add_argument('--checkpoint-retention',choices=CHECKPOINT_POLICIES,default=ALL_MODELS_LATEST_STATE,
+@@ -269,4 +269,9 @@
+     parser.add_argument('--formal-start',action='store_true',help=argparse.SUPPRESS)
+     args=parser.parse_args()
++    if args.total_steps is None:
++        args.total_steps = VerlSettings.total_steps
++    if (args.acceptance_run or args.acceptance_receipt or args.resume_from
++            or getattr(args, 'sft_checkpoint', None)):
++        parser.error('Quick uses the initial student and resumes only from its own checkpoints')
+     if args.execute_prepared:
+         use_frozen_runtime(args.execute_prepared)
+@@ -314,6 +319,10 @@
+     if settings.gpu_profile in MIXED_GPU_PROFILES and not args.plan_only:
+         check_a100_3090(pool,settings.gpu_profile)
+     if args.sv_bank:settings=replace(settings,sv_bank=args.sv_bank)
++    if (not settings.run_name.startswith('quick_') or settings.total_steps!=2
++            or settings.train_batch_size!=32 or settings.evaluation_freq!=2
++            or settings.save_freq<2):
++        parser.error('Quick requires a quick_ run name, batch size 32, two steps, and evaluation and saving at step 2')
+     loss=TrainingLossConfig(loss_type=args.loss,anchor_coef=args.anchor_coef,reference_model=args.reference_model)
+     experiment=read_json(ROOT/args.config)
+     if args.train_output_root:experiment['train_output_root']=args.train_output_root
+@@ -322,1 +331,1 @@
+-    else:plan['run_purpose']='formal_training'
++    else:plan['run_purpose']='quick_training'

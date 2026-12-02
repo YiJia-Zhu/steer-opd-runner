@@ -7,11 +7,13 @@ import uuid
 
 from steer_opd.direction_bank import file_sha256
 from steer_opd.resumable_core import atomic_json, digest, read_json
-from steer_opd.retention import MINIMAL, minimal, ALL_MODELS_LATEST_STATE, keep_model_history
+from steer_opd.retention import MINIMAL, minimal
+from steer_opd.training.checkpoint_policy import checkpoint_each_step, checkpoint_policy, keep_model_history
 
 MODEL_RECEIPT='model_checkpoint.complete.json'
 STATE_RETIREMENT='state_retirement.json'
-CHECKPOINT_METADATA={'checkpoint.complete.json',MODEL_RECEIPT,STATE_RETIREMENT}
+CHECKPOINT_OWNER='checkpoint.owner.json'
+CHECKPOINT_METADATA={'checkpoint.complete.json',MODEL_RECEIPT,STATE_RETIREMENT,CHECKPOINT_OWNER}
 SFT_LAYOUT = 'verl_sft_spmd_v1'
 
 
@@ -25,6 +27,70 @@ def _checkpoint_shards(plan, kind):
     ranks = len(plan['settings']['gpu_pool'])
     prefix = '' if plan.get('checkpoint_layout') == SFT_LAYOUT else 'actor/'
     return {f'{prefix}{kind}_world_size_{ranks}_rank_{rank}.pt' for rank in range(ranks)}
+
+
+def _archive_model(plan, step):
+    if not keep_model_history(plan):
+        return False
+    if not checkpoint_each_step(plan):
+        return True
+    settings = plan['settings']
+    return step == settings['total_steps'] or step % settings['save_freq'] == 0
+
+
+def _checkpoint_owner(plan, step):
+    return {'plan_binding': plan['binding'], 'step': step}
+
+
+def prepare_step_checkpoint(root, step, plan):
+    """Mark the target before upstream starts writing its full checkpoint."""
+    folder = Path(root) / f'global_step_{step}'
+    folder.mkdir(parents=True, exist_ok=True)
+    if folder.is_symlink():
+        raise ValueError('Checkpoint target contains data')
+    leftovers = tuple(folder.iterdir())
+    owner_temporary = re.compile(r'checkpoint\.owner\.json\.tmp\.[0-9]+')
+    if any(not owner_temporary.fullmatch(path.name) or path.is_symlink() or not path.is_file()
+           for path in leftovers):
+        raise ValueError('Checkpoint target contains data')
+    for path in leftovers:
+        path.unlink()
+    atomic_json(folder / CHECKPOINT_OWNER, _checkpoint_owner(plan, step))
+    _sync_directory(folder)
+    _sync_directory(folder.parent)
+
+
+def _checkpoint_garbage_prefix(plan):
+    return f'.checkpoint_gc_{digest(plan["binding"])}_'
+
+
+def _remove_step_checkpoint(path, step, plan):
+    trash = path.with_name(_checkpoint_garbage_prefix(plan) + str(step))
+    if trash.exists() or trash.is_symlink():
+        raise ValueError('Previous checkpoint cleanup is unfinished')
+    path.rename(trash)
+    _sync_directory(trash.parent)
+    shutil.rmtree(trash)
+    _sync_directory(trash.parent)
+
+
+def restore_step_checkpoint_history(root, saved, plan):
+    """Finish cleanup of prior saves only after the restore point is verified."""
+    root = Path(root)
+    prefix = _checkpoint_garbage_prefix(plan)
+    for path in root.glob(prefix + '*'):
+        if path.name.removeprefix(prefix).isdecimal() and path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+    current_step = int(saved.name.removeprefix('global_step_')) if saved is not None else 0
+    for path in root.glob('global_step_*'):
+        suffix = path.name.removeprefix('global_step_')
+        owner = path / CHECKPOINT_OWNER
+        if (suffix.isdecimal() and int(suffix) > current_step and not path.is_symlink()
+                and owner.is_file() and not owner.is_symlink()
+                and read_json(owner) == _checkpoint_owner(plan, int(suffix))):
+            _remove_step_checkpoint(path, int(suffix), plan)
+    if saved is not None:
+        prune_checkpoints(root, current_step, plan, committed=_read_full_receipt(saved, plan))
 
 
 def batch_root(folder, plan):
@@ -114,7 +180,7 @@ def _read_full_receipt(folder,plan):
 
 def _model_receipt(folder,full,plan):
     return {'schema':'opd_model_checkpoint_v1','plan_binding':plan['binding'],'step':full['step'],
-        'checkpoint_retention':ALL_MODELS_LATEST_STATE,
+        'checkpoint_retention':checkpoint_policy(plan),
         'source_receipt_sha256':file_sha256(folder/'checkpoint.complete.json'),
         'files':{name:item for name,item in full['files'].items() if not _resume_only(name, plan)}}
 
@@ -134,7 +200,7 @@ def validate_model_checkpoint(folder,plan):
     expected=_model_receipt(folder,full,plan)
     expected['binding']=digest(expected)
     required = _checkpoint_shards(plan, 'model')
-    if (full.get('checkpoint_retention')!=ALL_MODELS_LATEST_STATE or packet!=expected
+    if (not _archive_model(plan,full['step']) or full.get('checkpoint_retention')!=checkpoint_policy(plan) or packet!=expected
             or not required.issubset(packet['files'])
             or packet['files']!=_checkpoint_entries(folder,model_plan=plan)):
         raise ValueError('Retained model checkpoint identity or files changed')
@@ -210,11 +276,11 @@ def commit_checkpoint(root, step, plan):
         raise ValueError('Incomplete model/optimizer/RNG/dataloader checkpoint')
     receipt = {'schema': 'opd_checkpoint_v1', 'retention_policy': MINIMAL,
                'plan_binding': plan['binding'], 'step': step, 'files': files}
-    if keep_model_history(plan):receipt['checkpoint_retention']=ALL_MODELS_LATEST_STATE
+    if keep_model_history(plan):receipt['checkpoint_retention']=checkpoint_policy(plan)
     receipt['binding'] = digest(receipt)
     atomic_json(folder / 'checkpoint.complete.json', receipt)
     _sync_directory(folder)
-    if keep_model_history(plan):_commit_model_receipt(folder,receipt,plan)
+    if _archive_model(plan,step):_commit_model_receipt(folder,receipt,plan)
     _publish_latest(root,step,plan)
     return receipt
 
@@ -238,20 +304,31 @@ def prune_checkpoints(root,step,plan,*,committed=None):
                 or not (path / 'checkpoint.complete.json').is_file()):continue
         saved = read_json(path / 'checkpoint.complete.json')
         if saved.get('retention_policy') == MINIMAL and saved.get('plan_binding') == plan['binding']:
-            older.append(path)
+            older.append((int(match[1]),path,saved))
     if keep_model_history(plan):
         # Bind retirement to the already durable newest full restore point.
         replacement={'checkpoint':str(folder),'step':step,'plan_binding':plan['binding'],
             'receipt_sha256':file_sha256(folder/'checkpoint.complete.json')}
-        full=_read_full_receipt(folder,plan)
-        expected=_model_receipt(folder,full,plan);expected['binding']=digest(expected)
-        if read_json(folder/MODEL_RECEIPT)!=expected:raise ValueError('Newest model receipt changed before rotation')
-        for path in older:
-            # Historical checkpoints without the explicit model-history mark are untouched.
-            if read_json(path/'checkpoint.complete.json').get('checkpoint_retention')==ALL_MODELS_LATEST_STATE:
-                retire_checkpoint_state(path,plan,replacement=replacement)
+        if _archive_model(plan,step):
+            full=_read_full_receipt(folder,plan)
+            expected=_model_receipt(folder,full,plan);expected['binding']=digest(expected)
+            if read_json(folder/MODEL_RECEIPT)!=expected:raise ValueError('Newest model receipt changed before rotation')
+        for old_step,path,saved in older:
+            if saved.get('checkpoint_retention') != checkpoint_policy(plan):
+                continue
+            if not _archive_model(plan,old_step):
+                if _read_full_receipt(path,plan)['step'] != old_step:
+                    raise ValueError('Checkpoint step does not match its directory')
+                _remove_step_checkpoint(path,old_step,plan)
+                continue
+            if checkpoint_each_step(plan) and (path/STATE_RETIREMENT).is_file():
+                packet=read_json(path/MODEL_RECEIPT)
+                retired=_retirement_receipt(path,plan,packet)
+                if all(not (path/name).exists() and not (path/name).is_symlink() for name in retired['removed_files']):
+                    continue
+            retire_checkpoint_state(path,plan,replacement=replacement)
     else:
-        for path in older:shutil.rmtree(path)
+        for _,path,_ in older:shutil.rmtree(path)
 
 
 def _sync_directory(folder):
@@ -286,10 +363,16 @@ def recover_checkpoint(root,plan):
     # First save can crash between its receipt and latest-pointer publication.
     if tracker.exists():
         step=tracker.read_text().strip()
+        if not step and checkpoint_each_step(plan):
+            restore_tracker(root,None)
+            return None
         if not step.isdecimal():raise ValueError('Invalid checkpoint step tracker')
         folder=root/f'global_step_{step}'
         if (folder/'checkpoint.complete.json').exists():
-            validate_checkpoint(folder,plan);_publish_latest(root,int(step),plan)
+            receipt=validate_checkpoint(folder,plan)
+            if checkpoint_each_step(plan) and _archive_model(plan,int(step)) and not (folder/MODEL_RECEIPT).exists():
+                _commit_model_receipt(folder,receipt,plan)
+            _publish_latest(root,int(step),plan)
             return folder
         restore_tracker(root,None)
     return None

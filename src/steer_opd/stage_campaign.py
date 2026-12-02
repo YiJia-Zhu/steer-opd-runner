@@ -106,7 +106,7 @@ class Campaign:
             file=self.jobfile(1,role,job)
             self.gpu('reference_teacher' if role=='teacher' else 'source',
                 self.cfg['teacher_gpus'] if role=='teacher' else 1,
-                ['scripts/generate_static_sources.py','--job',str(file)],stage_output=target,stage=1)
+                ['scripts/generate_static_sources.py','--job',str(file)],role=role,stage_output=target,stage=1)
         return self.use(role,science,run)
 
     def directions(self,questions):
@@ -122,7 +122,7 @@ class Campaign:
                 self.gpu('activations' if role=='student' else 'activations_teacher',
                     self.cfg['teacher_gpus'] if role=='teacher' else 1,
                     ['scripts/capture_student_activations.py','--config',str(file),'--reader',role],
-                    stage_output=target,stage=2)
+                    role=role,stage_output=target,stage=2)
             self.use('capture_'+role,science,run,materialized=True)
         common={q['id'] for q in questions}
         for role in roles:
@@ -186,7 +186,7 @@ class Campaign:
             file=self.jobfile(3,'native_teacher',base)
             self.gpu('native_teacher',self.cfg['teacher_gpus'],
                 ['scripts/score_compass_sources.py','--job',str(file),'--role','teacher','--execute'],
-                stage_output=target,stage=3)
+                role='teacher',stage_output=target,stage=3)
         self.use('native_teacher',science,score)
         base['teacher_scores']=str(artifact_dir(self.cfg,'native_teacher'))
         return base
@@ -229,7 +229,7 @@ class Campaign:
                 interpreter=str(ROOT/self.cfg['screen_python']) if self.cfg.get('screen_python') else None
                 self.gpu('overlap_'+split+'_'+role,self.cfg['teacher_gpus'] if role=='teacher' else 1,
                     ['scripts/run_overlap_ablation.py','--job',str(file),'--execute'],
-                    interpreter=interpreter,stage_output=target,stage=3)
+                    role=role,interpreter=interpreter,stage_output=target,stage=3)
             found=self.use(name,science,run,target=target)
             if role=='student':students=found
         # Reused role outputs are immutable; compose root summaries from their owners.

@@ -118,8 +118,8 @@ def prepare(cfg):
         benchmark_rows(questions)
         job = generation_job(cfg, codecs['teacher'], 'teacher', added)
         sampling_fields = ('model', 'tokenizer_paths', 'max_tokens', 'temperature', 'top_p',
-                           'presence_penalty', 'seed', 'head_dtype', 'tensor_parallel_size')
-        if any(job[key] != original_job[key] for key in sampling_fields):
+                           'top_k', 'presence_penalty', 'repetition_detection', 'seed', 'head_dtype', 'tensor_parallel_size')
+        if any(job.get(key) != original_job.get(key) for key in sampling_fields):
             raise ValueError('Expanded teacher generation settings differ from the original SFT teacher job')
         job['bind_checkpoint_content'] = True
         job['execution_hold'] = cfg['execution_hold']

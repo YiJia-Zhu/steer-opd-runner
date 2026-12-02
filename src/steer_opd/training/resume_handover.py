@@ -5,7 +5,7 @@ import shutil
 from steer_opd.direction_bank import file_sha256
 from steer_opd.resumable_core import ROOT,read_json,atomic_json,digest
 from steer_opd.training.paths import training_path,stored_path,is_retirable_training_checkpoint
-from steer_opd.retention import keep_model_history
+from steer_opd.training.checkpoint_policy import keep_model_history
 
 
 def bind_resume_source(plan,checkpoint):
@@ -41,9 +41,10 @@ def bind_resume_source(plan,checkpoint):
     if not (source_root/'checkpoints/latest_checkpointed_iteration.txt').is_file():raise ValueError('Uncommitted source checkpoint')
     if int((source_root/'checkpoints/latest_checkpointed_iteration.txt').read_text())<step:
         raise ValueError('Source step is not committed')
-    required=[path/'data.pt',*(path/'actor'/f'{kind}_world_size_2_rank_{rank}.pt'
-        for kind in ('model','optim','extra_state') for rank in (0,1))]
-    if any(not p.is_file() for p in required):raise ValueError('Incomplete two-rank resume checkpoint')
+    ranks=len(source['settings']['gpu_pool'])
+    required=[path/'data.pt',*(path/'actor'/f'{kind}_world_size_{ranks}_rank_{rank}.pt'
+        for kind in ('model','optim','extra_state') for rank in range(ranks))]
+    if any(not p.is_file() for p in required):raise ValueError(f'Incomplete {ranks}-rank resume checkpoint')
     files={stored_path(p):{'sha256':file_sha256(p),'size':p.stat().st_size,'mtime_ns':p.stat().st_mtime_ns}
            for p in required}
     plan['resume_source']={'checkpoint':stored_path(path),'step':step,

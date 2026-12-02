@@ -14,7 +14,7 @@ from steer_opd.compass_job import model_path, MODEL_ROLES
 from steer_opd.method_config import TEACHER_DIRECTION_VERSION
 from steer_opd.experiment_runtime import child_environment, console_log, source_revision, timestamp
 from steer_opd.resumable_core import ROOT, atomic_json, digest, read_json
-from run_ablation import missing_assets
+from run_ablation import missing_assets, role_gpu_ids
 from run_on_idle_gpus import parse_gpu_ids,tee_process
 from steer_opd.stage_io import configure_layout,metadata_dir,logs_dir,component_target,frozen_data_dir
 from steer_opd.artifact_reuse import StageArtifacts,contract
@@ -63,12 +63,13 @@ def parser():
     p.add_argument('--rank-metric',choices=['overlap','P_overlap'],default='overlap')
     p.add_argument('--gate-target-rate',type=float,default=.2)
     p.add_argument('--teacher-tp',type=int,choices=[1,2],default=2)
+    p.add_argument('--teacher-gpu-id', type=int, help='Place the TP1 teacher on this physical GPU')
     p.add_argument('--gpu-memory',type=float,default=.75);p.add_argument('--wait-seconds',type=int,default=3600)
     p.add_argument('--reference-max-tokens',type=int,default=DEFAULT_MAX_GENERATION_LENGTH);p.add_argument('--source-max-tokens',type=int,default=DEFAULT_MAX_GENERATION_LENGTH)
     p.add_argument('--sv-max-context-len',type=int,default=2048,help='Prompt+answer limit for SV-training activation extraction')
     p.add_argument('--reference-temperature',type=float,default=1.);p.add_argument('--reference-top-p',type=float,default=1.)
     p.add_argument('--presence-penalty',type=float,default=DEFAULT_PRESENCE_PENALTY,
-        help='Teacher and student generation penalty; fixed-prefix scores remain raw')
+        help='Teacher reference generation penalty; student generation uses the student sampling policy')
     p.add_argument('--candidate-tensor-format','--candidate-tensor-compression',dest='candidate_tensor_compression',
         choices=[*SUPPORTED_FORMATS,'none','gzip'],default=DEFAULT_CANDIDATE_FORMAT,
         help='New candidate storage; old none/gzip options remain supported')
@@ -109,6 +110,13 @@ def build_config(args):
     cfg['candidate_tensor_compression']=args.candidate_tensor_compression
     if args.base_question_source:
         cfg['base_question_source']=args.base_question_source
+    if args.teacher_gpu_id is not None:
+        if args.teacher_tp != 1 or args.teacher_gpu_id not in gpu_ids or len(gpu_ids) < 2:
+            raise ValueError('A dedicated TP1 teacher must be in the GPU pool alongside at least one student GPU')
+        cfg['gpu_pool_by_role'] = {
+            'teacher': [args.teacher_gpu_id],
+            'student': [gpu for gpu in gpu_ids if gpu != args.teacher_gpu_id],
+        }
     if args.data_policy=='all_train':
         cfg['data_policy']='all_train'
         cfg['training_input_data_dir']=args.input_data_dir
@@ -181,7 +189,8 @@ def run_validation(cfg,gpu_ids,config_path):
                 else:
                     attempt=output/'attempts'/f'{role}_{backend}_{time.time_ns()}'
                     launch=[sys.executable,'scripts/run_on_idle_gpus.py','--count',str(cfg['teacher_gpus'] if role=='teacher' else 1),
-                        '--gpu-ids',gpu_ids,'--wait-seconds',str(cfg['gpu_wait_seconds']),'--run-dir',str(attempt),'--',*command]
+                        '--gpu-ids',role_gpu_ids(cfg, role, gpu_ids),
+                        '--wait-seconds',str(cfg['gpu_wait_seconds']),'--run-dir',str(attempt),'--',*command]
                     run_command(launch,env)
                 progress.update(key=f'{role}_{backend}')
         atomic_json(output/'passed.json',{'status':'passed','binding':binding,'completed_at':timestamp(),

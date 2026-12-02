@@ -1,4 +1,4 @@
-"""Sleep-enabled frozen scorers sharing the one admitted two-GPU training pool."""
+"""Sleep-enabled frozen scorers using the whole-job GPU admission."""
 import argparse
 import fcntl
 import os
@@ -16,6 +16,16 @@ from steer_opd.training.telemetry import phase
 from steer_opd.training.scoring_request import SCHEMA as REQUEST_SCHEMA,read_native_request
 from steer_opd.training.retention import batch_root
 from steer_opd.training.paths import training_path
+from steer_opd.training.verl_plan import DEDICATED_GPU_MODES,MIXED_GPU_PROFILES,SHARED_FOUR_GPU_MODE,SHARED_GPU_MODE
+from steer_opd.training.sleep_engine import frozen_idle_state
+
+
+def scorer_tp(settings, role):
+    return 2 if role == 'teacher' and settings.get('gpu_profile') not in MIXED_GPU_PROFILES else 1
+
+
+def scorer_startup_seconds(plan, role):
+    return 1800 if role == 'teacher' and plan['resource_mode'] in (*DEDICATED_GPU_MODES,SHARED_FOUR_GPU_MODE) else 600
 
 
 def process_ticks(pid):
@@ -44,11 +54,14 @@ def run_role(plan,folder,role):
     tokenizer_path=plan['tokenizer_paths']['teacher'] if role=='teacher' else path
     codec=ByteLevelCodec(AutoTokenizer.from_pretrained(ROOT/tokenizer_path,local_files_only=True))
     memory={'teacher':s['teacher_memory'],'reference':s['reference_memory'],'student_anchor':s['anchor_memory']}[role]
+    teacher_tp1 = role == 'teacher' and scorer_tp(s, role) == 1
     logs=ROOT/plan['output']/'logs'
-    with phase(logs,f'{role}_model_initialization'):
+    startup_seconds=scorer_startup_seconds(plan,role)
+    with phase(logs,f'{role}_model_initialization',timeout_seconds=startup_seconds):
         engine=create_sleep_engine(ROOT/path,codec.support_size,max_model_len=s['score_max_model_len'],
-            tensor_parallel_size=2 if role=='teacher' else 1,memory=memory,batch_invariant=role=='student_anchor')
-    residency=FrozenEngineResidency(engine)
+            tensor_parallel_size=scorer_tp(s, role), memory=memory, batch_invariant=role=='student_anchor',
+            enforce_eager=teacher_tp1, disable_autotune=teacher_tp1, startup_seconds=startup_seconds)
+    residency=FrozenEngineResidency(engine,idle_state=frozen_idle_state(plan,role))
     vectors=None
     if role=='teacher':
         bank=torch.load(ROOT/s['sv_bank'],map_location='cpu',weights_only=True)
@@ -56,8 +69,8 @@ def run_role(plan,folder,role):
                    'alpha':s['alpha'],'layers':[s['teacher_layer']]}
         if s['operator']=='additive':condition['additive_scaling']='raw_mean_difference_v1'
         vectors,_=candidate_vectors(bank,{'id':'global'},condition)
-    with phase(logs,f'{role}_initial_sleep'):residency.sleep()
-    atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':'asleep','pid':os.getpid(),'plan_binding':plan['binding']})
+    with phase(logs,f'{role}_initial_sleep',idle_state=residency.idle_state):residency.sleep()
+    atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':residency.state,'pid':os.getpid(),'plan_binding':plan['binding']})
     previous=None;pending=None
     while True:
         check_owner(folder)
@@ -70,7 +83,7 @@ def run_role(plan,folder,role):
                     pending=command['request_id']
                     with phase(logs,f'{role}_model_wake'):residency.wake()
                 elif command['action']=='sleep':
-                    with phase(logs,f'{role}_model_sleep'):residency.sleep()
+                    with phase(logs,f'{role}_model_sleep',idle_state=residency.idle_state):residency.sleep()
                     pending=None
                 else:raise ValueError('Unknown shared-pool control action')
                 previous=command['command_id']
@@ -117,10 +130,18 @@ def main():
     if plan.get('scoring_request_schema')!=REQUEST_SCHEMA:
         raise ValueError('Prepare a new training plan for array-backed scoring requests')
     if folder!=(ROOT/plan['output']/'scorer').resolve():raise ValueError('Scorer directory differs from training plan')
-    if not os.environ.get('STEER_OPD_GPU_ADMISSION'):raise RuntimeError('One shared-pool GPU admission is required')
-    if not plan.get('explicit_training_run') or plan['resource_mode']!='shared_two_gpu':
-        raise RuntimeError('Expected an explicitly accepted shared-two-card training plan')
+    if not os.environ.get('STEER_OPD_GPU_ADMISSION'):raise RuntimeError('Whole-job GPU admission is required')
+    mode=plan['resource_mode']
+    if not plan.get('explicit_training_run') or mode not in (SHARED_GPU_MODE,SHARED_FOUR_GPU_MODE,*DEDICATED_GPU_MODES):
+        raise RuntimeError('Expected an explicitly accepted training plan with GPU admission')
+    visible=os.environ['CUDA_VISIBLE_DEVICES'].split(',')
+    if mode in DEDICATED_GPU_MODES:
+        admission=read_json(folder/'runtime_admission.json')
+        if visible!=[admission['teacher_gpu_uuid']] or plan['training_loss']['loss_type']!='traditional_opd':
+            raise ValueError('The frozen teacher must use its dedicated GPU')
     if args.role:return run_role(plan,folder,args.role)
+    if mode not in DEDICATED_GPU_MODES and len(visible)!=len(plan['settings']['gpu_pool']):
+        raise ValueError('Scorer visibility differs from the shared GPU pool')
     folder.mkdir(parents=True,exist_ok=True)
     lock=(folder/'service.lock').open('a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     (folder/'stop.json').unlink(missing_ok=True)
@@ -128,8 +149,6 @@ def main():
     children=[];births=[];logs=[]
     def interrupted(signum,frame):raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM,interrupted)
-    visible=os.environ['CUDA_VISIBLE_DEVICES'].split(',')
-    if len(visible)!=2:raise ValueError('Exactly two GPUs must have been admitted for the complete job')
     try:
         # Initialize one role at a time; each reports asleep before the next
         # role initializes. Only one frozen role may subsequently be awake.
@@ -139,18 +158,27 @@ def main():
             # during initialization, before the student has handed over GPUs.
             (folder/'control'/f'{role}.json').unlink(missing_ok=True)
             log=(folder/(role+'.log')).open('a');logs.append(log)
-            env={**os.environ,'CUDA_VISIBLE_DEVICES':','.join(visible if role=='teacher' else visible[:1])}
+            env={**os.environ,'CUDA_VISIBLE_DEVICES':','.join(visible[:scorer_tp(plan['settings'], role)])}
+            startup_seconds=scorer_startup_seconds(plan,role)
+            if startup_seconds>600:env['VLLM_ENGINE_READY_TIMEOUT_S']=str(startup_seconds)
+            ready_timeout=startup_seconds+300  # Tokenizer and initial sleep also precede readiness.
             child=subprocess.Popen([sys.executable,'-m','steer_opd.training.scorer_service','--plan',args.plan,
                 '--folder',str(folder),'--role',role],env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
             children.append(child);births.append(process_ticks(child.pid))
             atomic_json(folder/'role_processes.json',[{'pid':c.pid,'start_ticks':b} for c,b in zip(children,births)])
             started=time.monotonic()
-            while not (folder/('ready_'+role+'.json')).exists():
+            role_ready = folder/('ready_'+role+'.json')
+            while not role_ready.exists():
                 check_owner(folder)
                 if child.poll() is not None:raise RuntimeError(f'{role} scorer exited; see {folder/(role+".log")}')
-                if time.monotonic()-started>900:raise TimeoutError(f'{role} scorer initialization timed out')
+                if time.monotonic()-started>ready_timeout:
+                    raise TimeoutError(f'{role} scorer did not report ready within {ready_timeout}s')
                 time.sleep(.2)
-        atomic_json(folder/'ready.json',{'roles':roles,'state':'asleep','plan_binding':plan['binding'],'pid':os.getpid()})
+            ready = read_json(role_ready)
+            if (ready['state'], ready['pid'], ready['plan_binding']) != (frozen_idle_state(plan, role), child.pid, plan['binding']):
+                raise ValueError(f'{role} scorer readiness does not match its process and GPU plan')
+        atomic_json(folder/'ready.json',{'roles':roles,'state':frozen_idle_state(plan,'teacher'),
+            'plan_binding':plan['binding'],'pid':os.getpid()})
         while True:
             check_owner(folder)
             if any(p.poll() is not None for p in children):raise RuntimeError('A frozen scorer exited unexpectedly')

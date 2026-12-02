@@ -34,8 +34,9 @@ def bind_old_log_probs(batch):
         penalties=np.asarray(extras[PRESENCE_FIELD])
         if penalties.shape!=(len(responses),):
             raise ValueError('Missing or invalid per-trajectory presence penalty metadata')
-        penalties=np.asarray([presence_penalty({'presence_penalty':v}) for v in penalties])
-        batch.meta_info['steer_opd_raw_logprobs_are_behavior_logprobs'] = bool((penalties==0.).all())
+        for value in penalties:
+            presence_penalty({'presence_penalty': value})
+        batch.meta_info['steer_opd_raw_logprobs_are_behavior_logprobs'] = False
     tensors['old_log_probs'] = values.detach()
     batch.meta_info['steer_opd_student_logprob_source'] = SOURCE
     batch.meta_info['steer_opd_probability_basis'] = RAW_PROBABILITY_BASIS

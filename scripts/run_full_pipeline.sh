@@ -16,21 +16,21 @@ QUESTION_COUNT="${QUESTION_COUNT:-1024}"  # 当前统一训练池固定1024题�
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-32}" # 当前正式训练每step32题，每题4条回答，共128条；1024题一轮32个step。
 TOTAL_STEPS="${TOTAL_STEPS:-64}"          # 正整数，最多64；64步正好完整遍历两轮，改小可提前停止。
 EVAL_EVERY="${EVAL_EVERY:-16}"            # 正整数；默认step0/16/32/48/64评测，提前结束时最后一步也评测。
-SAVE_EVERY="${SAVE_EVERY:-$EVAL_EVERY}"    # 正整数；默认与评测对齐，每16步及最终步保存模型。
-CHECKPOINT_RETENTION="${CHECKPOINT_RETENTION:-all_models_latest_state_v1}" # all_models_latest_state_v1：各保存点的模型都保留，恢复状态仅留最新；latest_full_v1：只留最新完整ckpt。
+SAVE_EVERY="${SAVE_EVERY:-16}"            # 默认每16步及末步归档模型。
+CHECKPOINT_RETENTION="${CHECKPOINT_RETENTION:-stepwise_latest_state_v1}" # 每步保存最新完整恢复状态，并在归档点保留模型。
 
 # ==================== GPU、采样与监控 ====================
 GPU_IDS="${GPU_IDS:-2,3}"                 # 恰好两张物理卡，例如 0,1 或 2,3；准备和训练共用此池，繁忙时排队。
 WAIT_SECONDS="${WAIT_SECONDS:-3600}"      # 每次 GPU 准入最多等待的秒数，>=0；0 为不等待。
 PREP_GPU_MEMORY="${PREP_GPU_MEMORY:-0.75}" # 准备阶段引擎的显存比例，(0,1)；训练沿用既有独立显存配置。
-PRESENCE_PENALTY="${PRESENCE_PENALTY:-2.0}" # 准备生成、训练生成及评测统一使用，[-2,2]；0 为无惩罚，评分/loss 仍用原始概率。
+PRESENCE_PENALTY="${PRESENCE_PENALTY:-2.0}" # 教师参考回答的 presence penalty。
 REFERENCE_MAX_TOKENS="${REFERENCE_MAX_TOKENS:-16384}" # SV 准备时教师回答长度上限，正整数。
 SOURCE_MAX_TOKENS="${SOURCE_MAX_TOKENS:-16384}"       # SV 准备时初始学生回答长度上限，正整数。
 OVERLAP_METRICS="${OVERLAP_METRICS:-1}"   # 1：每个训练 step 记录 overlap/P_overlap 标量；0：关闭训练内 overlap，准备阶段仍计算双指标。
 HF_PARITY="${HF_PARITY:-0}"               # 0：EasySteer 师生 GPU 验收；1：额外做 HF 数值对照。
 CANDIDATE_TENSOR_FORMAT="${CANDIDATE_TENSOR_FORMAT:-parquet_zstd}" # overlap 产物格式：parquet_zstd / npz_compressed / npz / pt / pt_gzip。
 # 当前正式训练配方：最多64 steps，32题/step，每题4条（seed42/43/44/45），AdamW lr=1e-6。
-# 训练回答上限16384；temperature=1、top_p=1、top_k=-1。准备阶段每请求 seed42。
+# 学生回答上限16384，temperature=.7，top_p=.8，top_k=20，presence_penalty=0，连续重复8次停止。
 # 自动在 step0、每16步及最后一步评测裸学生：MATH-500 500题 + AIME2025 30题，每题1条。
 
 # ==================== 数据、身份与保存位置 ====================

@@ -12,7 +12,8 @@ from steer_opd.compass_alignment import aligned_metrics
 from steer_opd.prefix_matching import METRIC_VERSION,RULE_VERSION,P_DEFINITION
 from steer_opd.resumable_core import ROOT,atomic_json
 from steer_opd.static_masks import validate_native_score
-from steer_opd.retention import minimal,keep_model_history
+from steer_opd.retention import minimal
+from steer_opd.training.checkpoint_policy import keep_model_history
 
 
 def save_top16(path,records):

@@ -83,6 +83,8 @@ class ResourceMonitor:
     def sample(self,previous,elapsed):
         now=resources();old={(p['pid'],p['birth']):p['cpu_seconds'] for p in previous.get('processes',[])}
         cpu=sum(max(0,p['cpu_seconds']-old.get((p['pid'],p['birth']),p['cpu_seconds'])) for p in now['processes'])
+        host = psutil.virtual_memory()
+        host_memory = {'total_bytes': host.total, 'available_bytes': host.available}
         gpus=[]
         try:
             import csv
@@ -93,7 +95,7 @@ class ResourceMonitor:
         except (OSError,subprocess.SubprocessError,ValueError):pass
         event(self.folder,'resources',cpu_percent_one_core_100=100*cpu/max(elapsed,.001),
               cpu_scope='driver_and_current_descendants; newly_observed_processes_start_next_interval',
-              rss_bytes=now['rss_bytes'],processes=now['processes'],gpus=gpus)
+              rss_bytes=now['rss_bytes'],processes=now['processes'],gpus=gpus,host_memory=host_memory)
         if self.writer is not None:
             tick=int(time.monotonic()-self.started)
             self.writer.add_scalar('system/cpu_percent_one_core_100',100*cpu/max(elapsed,.001),tick)

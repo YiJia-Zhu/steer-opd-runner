@@ -18,15 +18,18 @@ from steer_opd.direction_bank import file_sha256
 from steer_opd.evaluation_text import FORMAT, response_path, responses_complete, save_responses
 from steer_opd.execution_policy import POLICY_KEYS, require_execution_allowed
 from steer_opd.experiment_runtime import StageCheckpoint, child_environment, configure_seed
-from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH, DEFAULT_PRESENCE_PENALTY, presence_penalty
+from steer_opd.generation_policy import (DEFAULT_MAX_GENERATION_LENGTH, DEFAULT_STUDENT_PRESENCE_PENALTY,
+    presence_penalty, student_sampling, vllm_repetition_detection)
 from steer_opd.math_data import prompt_ids
 from steer_opd.resumable_core import ROOT, atomic_json, digest, read_json
-from steer_opd.retention import ALL_MODELS_LATEST_STATE, MINIMAL
+from steer_opd.retention import MINIMAL
 from steer_opd.stage_io import project
 from steer_opd.training.benchmarks import benchmark_rows
+from steer_opd.training.checkpoint_policy import STEPWISE_LATEST_STATE, checkpoint_each_step
 from steer_opd.training.paths import training_output_dir
 from steer_opd.training.retention import (
-    SFT_LAYOUT, commit_checkpoint, prune_checkpoints, recover_checkpoint, validate_model_checkpoint,
+    SFT_LAYOUT, commit_checkpoint, prepare_step_checkpoint, prune_checkpoints, recover_checkpoint,
+    restore_step_checkpoint_history, validate_model_checkpoint,
 )
 from steer_opd.training.storage import require_training_space
 from steer_opd.training.telemetry import ResourceMonitor, phase
@@ -236,6 +239,7 @@ def build_plan(args):
     files = (
         Path(__file__).resolve(), ROOT / 'src/steer_opd/evaluation_text.py', ROOT / 'src/steer_opd/math_data.py',
         ROOT / 'src/steer_opd/training/benchmarks.py', ROOT / 'src/steer_opd/training/retention.py',
+        ROOT / 'src/steer_opd/training/checkpoint_policy.py',
         ROOT / 'src/steer_opd/training/verl_reward.py', ROOT / 'src/steer_opd/generation_policy.py',
     )
     run_name = args.run_name or (EXPANDED_RUN_NAME if manifest else DEFAULT_RUN_NAME)
@@ -255,7 +259,7 @@ def build_plan(args):
         'input_sha256': inputs,
         'implementation_sha256': {str(path.relative_to(ROOT)): file_sha256(path) for path in files},
         'verl_revision': VERL_REVISION, 'seed': 42, 'teacher_steering': False,
-        'checkpoint_layout': SFT_LAYOUT, 'checkpoint_retention': ALL_MODELS_LATEST_STATE, 'retention_policy': MINIMAL,
+        'checkpoint_layout': SFT_LAYOUT, 'checkpoint_retention': STEPWISE_LATEST_STATE, 'retention_policy': MINIMAL,
         'evaluation': {**evaluation, 'steps': [*range(0, steps, args.save_freq), steps]},
         'evaluation_response_format': FORMAT,
         'settings': {'gpu_pool': list(pool), 'train_batch_size': args.batch_size, 'total_steps': steps,
@@ -295,7 +299,7 @@ def sft_config(plan):
     config.trainer.seed = plan['seed']
     config.trainer.total_epochs = s['epochs']
     config.trainer.total_training_steps = s['total_steps']
-    config.trainer.save_freq = s['save_freq']
+    config.trainer.save_freq = 1 if checkpoint_each_step(plan) else s['save_freq']
     config.trainer.n_gpus_per_node = len(s['gpu_pool'])
     config.trainer.logger = ['console', 'tensorboard']
     OmegaConf.resolve(config)
@@ -397,10 +401,16 @@ def train_worker(plan):
             super()._build_ckpt_handler()
             save = self.ckpt_handler.save_checkpoint
             root = Path(self.config.trainer.default_local_dir)
+            stepwise = checkpoint_each_step(plan)
 
             def save_checkpoint(step):
                 if self.rank == 0:
                     require_training_space(root, 48 * 1024**3)
+                    if stepwise:
+                        prepare_step_checkpoint(root, step, plan)
+                if stepwise:
+                    # All ranks write into this directory, so wait for rank 0 to mark it.
+                    torch.distributed.barrier()
                 save(step)
                 if self.rank == 0:
                     with phase(root.parent / 'logs', 'sft_checkpoint_commit', step=step):
@@ -440,8 +450,8 @@ def evaluate_worker(plan, step, model):
             llm = LLM(model=str(model), tokenizer=str(ROOT / plan['student_tokenizer']), dtype='bfloat16',
                       tensor_parallel_size=1, max_model_len=max(map(len, prompts)) + DEFAULT_MAX_GENERATION_LENGTH,
                       generation_config='vllm', hf_overrides={'head_dtype': 'float32'}, seed=plan['seed'])
-        params = SamplingParams(n=1, seed=plan['seed'], temperature=1., top_p=1., top_k=-1,
-            max_tokens=DEFAULT_MAX_GENERATION_LENGTH, presence_penalty=plan['settings']['presence_penalty'])
+        params = SamplingParams(n=1, seed=plan['seed'], max_tokens=DEFAULT_MAX_GENERATION_LENGTH,
+            repetition_detection=vllm_repetition_detection(), **student_sampling(plan['settings']))
         outputs = llm.generate([{'prompt_token_ids': ids} for ids in prompts], params)
         if any(list(output.prompt_token_ids) != prompt or len(output.outputs) != 1
                for prompt, output in zip(prompts, outputs, strict=True)):
@@ -484,6 +494,8 @@ def execute(plan, frozen, admission):
         if not evaluation_complete(plan, 0):
             evaluate(0, student)
         latest = recover_checkpoint(checkpoints, plan)
+        if checkpoint_each_step(plan):
+            restore_step_checkpoint_history(checkpoints, latest, plan)
         if latest is None or latest.name != f'global_step_{steps[-1]}':
             train_env['TENSORBOARD_DIR'] = str(logs / 'tensorboard/train')
             with phase(logs, 'sft_training'):
@@ -530,8 +542,8 @@ def main():
     parser.add_argument('--wait-seconds', type=int, default=3600)
     parser.add_argument('--batch-size', type=int, default=32)
     parser.add_argument('--total-steps', type=int, help='Split one epoch into this many updates')
-    parser.add_argument('--save-freq', type=int, default=16)
-    parser.add_argument('--presence-penalty', type=float, default=DEFAULT_PRESENCE_PENALTY)
+    parser.add_argument('--save-freq', type=int, default=16, help='Archive model weights and evaluate every N updates')
+    parser.add_argument('--presence-penalty', type=float, default=DEFAULT_STUDENT_PRESENCE_PENALTY)
     args = parser.parse_args()
     frozen = args.execute_prepared or args.train_worker or args.eval_worker
     if frozen:

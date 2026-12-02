@@ -1,0 +1,49 @@
+{
+  "method": "static",
+  "schedule": "formal",
+  "run_name": "opd_n1024_static_json_v1",
+  "train_output_root": "outputs",
+  "gpu": {
+    "ids": [0, 1, 2, 3, 4],
+    "profile": "a100-4x3090",
+    "split_a100_rollout": true,
+    "wait_seconds": 3600
+  },
+  "training": {
+    "loss": "traditional_opd",
+    "learning_rate": 1e-6,
+    "total_steps": 64,
+    "batch_size": 32,
+    "rollouts_per_question": 4,
+    "seed": 42
+  },
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "presence_penalty": 0.0,
+    "max_response_tokens": 16384,
+    "score_context_tokens": 24576
+  },
+  "overlap_metrics": true,
+  "steering": {
+    "operator": "slerp",
+    "alpha": 0.1,
+    "teacher_layer": 29,
+    "bank": null,
+    "preparation": {
+      "max_context_tokens": 2048,
+      "teacher_max_response_tokens": 16384,
+      "student_max_response_tokens": 16384,
+      "teacher_presence_penalty": 2.0
+    }
+  },
+  "evaluation": {
+    "max_response_tokens": 16384,
+    "before_training": true,
+    "every": 16,
+    "benchmarks": {"MATH-500": 500, "AIME2025": 30},
+    "samples_per_question": 1
+  },
+  "checkpoint": {"archive_every": 8, "retention": "stepwise_latest_state_v1"}
+}

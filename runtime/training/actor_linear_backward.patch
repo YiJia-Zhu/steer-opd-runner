@@ -22,7 +22,7 @@
  
      class SteerTrainer(EvaluationTextMixin, RayPPOTrainer):
 @@ -156,6 +167,7 @@
-                 # initialization. All processes inherit the same two-card lease.
+                 # initialization. All processes use the same whole-job lease.
                  scorer.start()
                  _,worker_group=self.add_actor_rollout_worker(config)
 +                self.role_worker_mapping[Role.ActorRollout] = ray.remote(SteerActorRolloutWorker)

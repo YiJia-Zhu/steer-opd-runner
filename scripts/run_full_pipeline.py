@@ -16,7 +16,7 @@ from steer_opd.direction_bank import file_sha256
 from steer_opd.resumable_core import ROOT, digest, read_json
 from steer_opd.stage_io import component_target, frozen_data_dir, metadata_dir, project
 from steer_opd.tensor_checkpoint import DEFAULT_CANDIDATE_FORMAT, SUPPORTED_FORMATS
-from steer_opd.retention import ALL_MODELS_LATEST_STATE,CHECKPOINT_POLICIES
+from steer_opd.training.checkpoint_policy import STEPWISE_LATEST_STATE,CHECKPOINT_POLICIES,checkpoint_each_step
 from steer_opd.training.verl_plan import DEFAULT_DATA, VerlSettings, build_verl_plan, gpu_ids
 
 
@@ -39,11 +39,11 @@ def parser():
     p.add_argument('--total-steps',type=int,default=64)
     p.add_argument('--evaluation-freq',type=int,default=16)
     p.add_argument('--save-freq',type=int,default=16)
-    p.add_argument('--checkpoint-retention',choices=CHECKPOINT_POLICIES,default=ALL_MODELS_LATEST_STATE)
+    p.add_argument('--checkpoint-retention',choices=CHECKPOINT_POLICIES,default=STEPWISE_LATEST_STATE)
     p.add_argument('--gpu-ids', default='0,1')
     p.add_argument('--wait-seconds', type=int, default=3600)
     p.add_argument('--prep-gpu-memory', type=float, default=.75)
-    p.add_argument('--presence-penalty', type=float, default=2.)
+    p.add_argument('--presence-penalty', type=float, default=2., help='Teacher reference generation penalty')
     p.add_argument('--reference-max-tokens', type=int, default=16384)
     p.add_argument('--source-max-tokens', type=int, default=16384)
     p.add_argument('--overlap-metrics', type=int, choices=[0, 1], default=1)
@@ -98,7 +98,7 @@ def training_settings(args, cfg):
         gpu_pool=gpu_ids(args.gpu_ids), run_name=args.train_run_name or 'opd_' + cfg['param_name'],
         teacher_layer=args.teacher_layer, operator=args.operator, alpha=args.alpha,
         sv_bank=str(component_target(cfg, 'bank_teacher') / 'S-T_global.pt'),
-        presence_penalty=args.presence_penalty, monitor_overlap=bool(args.overlap_metrics),
+        monitor_overlap=bool(args.overlap_metrics),
         monitor_evaluation=True, gpu_wait_seconds=args.wait_seconds,
         train_batch_size=args.batch_size,total_steps=args.total_steps,evaluation_freq=args.evaluation_freq,
         save_freq=args.save_freq,checkpoint_retention=args.checkpoint_retention)
@@ -187,7 +187,10 @@ def main():
     print(f'物理GPU池：{args.gpu_ids}；同一1024题用于SV、overlap及OPD；最多{settings.total_steps}步。', flush=True)
     print(f'训练：{settings.train_batch_size}题×4条/step，lr=1e-6，seed42/43/44/45；固定SV与强度。', flush=True)
     print(f'评测：step0、每{settings.evaluation_freq}步及末步；裸学生 MATH-500(500) + AIME2025(30)，每题1条。', flush=True)
-    print(f'模型checkpoint：每{settings.save_freq}步及末步；策略={settings.checkpoint_retention}。',flush=True)
+    if checkpoint_each_step(plan):
+        print(f'每步保存最新完整恢复状态。每{settings.save_freq}步及末步归档模型。',flush=True)
+    else:
+        print(f'每{settings.save_freq}步及末步保存 checkpoint。策略为 {settings.checkpoint_retention}。',flush=True)
     print(f"准备输出：{cfg['run_dir']}\n训练输出：{plan['output']}\n存储：{plan['retention_policy']}", flush=True)
     print(f"冻结题集（只读）：{cfg['input_data_dir']}", flush=True)
     missing = missing_assets(cfg)
@@ -209,8 +212,17 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     with (meta / 'full_pipeline.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        request_settings = {**asdict(settings), 'gpu_pool': list(settings.gpu_pool)}
+        if settings.teacher_gpu is None:
+            request_settings.pop('teacher_gpu')
+        if settings.student_vllm_runner is None:
+            request_settings.pop('student_vllm_runner')
+        if not settings.student_vllm_sync_scheduling:
+            request_settings.pop('student_vllm_sync_scheduling')
+        if not settings.student_rollout_exclude_gpus:
+            request_settings.pop('student_rollout_exclude_gpus')
         request = {'schema': 'teacher_global_all_full_pipeline_v3', 'preparation': cfg,
-                   'training_settings': {**asdict(settings), 'gpu_pool': list(settings.gpu_pool)},
+                   'training_settings': request_settings,
                    'train_output_root': args.train_output_root,
                    'launcher_sources': {name: (ROOT / name).read_text() for name in
                                         ('scripts/run_full_pipeline.sh', 'scripts/run_full_pipeline.py')}}

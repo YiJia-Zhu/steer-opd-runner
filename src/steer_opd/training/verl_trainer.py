@@ -9,6 +9,7 @@ from steer_opd.training.telemetry import phase,event
 from steer_opd.training.rollout_logprobs import SOURCE as STUDENT_LOGPROB_SOURCE,bind_old_log_probs
 from steer_opd.generation_policy import validate_training_sampling_policy
 from steer_opd.retention import minimal
+from steer_opd.training.checkpoint_policy import checkpoint_each_step, manage_checkpoint_rotation
 
 
 def serializable_metrics(value):
@@ -36,7 +37,19 @@ def task_runner_class():
             if 'tensorboard' in self.config.trainer.logger and not minimal(self.steer_plan):
                 from torch.utils.tensorboard import SummaryWriter
                 self.validation_generations_logger.writer=SummaryWriter(str(self.log_folder/'tensorboard/samples'),flush_secs=10)
-            with phase(self.log_folder,'student_model_and_rollout_initialization'):super().init_workers()
+            from contextlib import nullcontext
+            rollout_factory = nullcontext()
+            if self.steer_plan['settings'].get('split_a100_rollout'):
+                from unittest.mock import patch
+                from verl.trainer.ppo import ray_trainer
+                from steer_opd.training.split_rollout import SplitRolloutManager
+
+                rollout_factory = patch.object(ray_trainer, 'LLMServerManager', SplitRolloutManager)
+            with phase(self.log_folder,'student_model_and_rollout_initialization'), rollout_factory:
+                super().init_workers()
+            if self.steer_plan['settings'].get('student_rollout_exclude_gpus'):
+                from steer_opd.training.rollout_routes import configure_rollout_routes
+                configure_rollout_routes(self.llm_server_manager,self.steer_plan,self.log_folder)
             from steer_opd.training.rollout_seeds import SeededRolloutManager
             self.async_rollout_manager=SeededRolloutManager(self.async_rollout_manager,self.steer_plan)
             # Upstream ends init_workers with all student rollout replicas asleep.
@@ -73,17 +86,23 @@ def task_runner_class():
             norms=result.meta_info['metrics']['actor/grad_norm']
             if not all(math.isfinite(float(v)) for v in norms):
                 raise RuntimeError('Nonfinite gradient norm; refuse to record a successful update')
-            event(self.log_folder,'optimizer_update_committed',step=self.global_steps,
-                  metrics=result.meta_info.get('metrics',{}))
+            metrics = result.meta_info.get('metrics', {})
+            if checkpoint_each_step(self.steer_plan):
+                self.pending_optimizer_update = (self.global_steps, metrics, len(rows))
+            else:
+                self._record_optimizer_update(metrics, len(rows))
+            return result
+
+        def _record_optimizer_update(self, metrics, trajectories):
+            event(self.log_folder,'optimizer_update_committed',step=self.global_steps,metrics=metrics)
             if self.steer_plan.get('run_purpose')=='formal_training' and self.global_steps==self.steer_plan.get('resume_source',{}).get('step',0)+1:
                 atomic_json(ROOT/self.steer_plan['output']/'metadata/formal_runtime_acceptance.json',{
                     'status':'passed','plan_binding':self.steer_plan['binding'],'actual_step':self.global_steps,
-                    'trajectories':len(rows),'loss_type':'traditional_opd','resource_mode':'shared_two_gpu',
+                    'trajectories':trajectories,'loss_type':'traditional_opd','resource_mode':self.steer_plan['resource_mode'],
                     'student_logprob_source':STUDENT_LOGPROB_SOURCE,
                     'validation_scope':'full-batch generation, scoring, handover and finite optimizer update',
                     'numeric_equivalence':'not_claimed; rollout/actor discrepancy logged per step'})
             self.scorer.release_batch(self.global_steps)
-            return result
 
         def _validate(self,merged=False):
             self.handover.require_student()
@@ -100,21 +119,30 @@ def task_runner_class():
         def _save_checkpoint(self):
             self.handover.require_student()
             from steer_opd.training.storage import require_training_space
+            from steer_opd.training.retention import commit_checkpoint, prepare_step_checkpoint, prune_checkpoints, recover_checkpoint
             require_training_space(ROOT/self.steer_plan['output'],48*1024**3)
             checkpoint_root=ROOT/self.steer_plan['output']/'checkpoints'
+            stepwise = checkpoint_each_step(self.steer_plan)
+            managed = manage_checkpoint_rotation(self.steer_plan)
             try:
                 with phase(self.log_folder,'checkpoint_save',step=self.global_steps):
+                    if stepwise:
+                        pending_step, metrics, trajectories = self.pending_optimizer_update
+                        if pending_step != self.global_steps:
+                            raise ValueError('Checkpoint and optimizer update are for different steps')
+                        prepare_step_checkpoint(checkpoint_root,self.global_steps,self.steer_plan)
                     result=super()._save_checkpoint()
-                    if minimal(self.steer_plan):
-                        from steer_opd.training.retention import commit_checkpoint
+                    if managed:
                         receipt=commit_checkpoint(checkpoint_root,self.global_steps,self.steer_plan)
             except Exception:
-                if minimal(self.steer_plan):
-                    from steer_opd.training.retention import recover_checkpoint
+                if managed:
                     recover_checkpoint(checkpoint_root,self.steer_plan)
                 raise
-            if minimal(self.steer_plan):
-                from steer_opd.training.retention import prune_checkpoints
+            if stepwise:
+                event(self.log_folder,'checkpoint_committed',step=self.global_steps)
+                self._record_optimizer_update(metrics, trajectories)
+                self.pending_optimizer_update = None
+            if managed:
                 prune_checkpoints(checkpoint_root,self.global_steps,self.steer_plan,committed=receipt)
             from steer_opd.training.resume_handover import retire_resume_source
             retire_resume_source(self.steer_plan,self.global_steps)
@@ -122,14 +150,29 @@ def task_runner_class():
 
         def _load_checkpoint(self):
             self.handover.require_student()
-            if minimal(self.steer_plan):
-                from steer_opd.training.retention import recover_checkpoint
+            if manage_checkpoint_rotation(self.steer_plan):
+                from steer_opd.training.retention import recover_checkpoint, restore_step_checkpoint_history
                 checkpoint_root=ROOT/self.steer_plan['output']/'checkpoints'
                 saved=recover_checkpoint(checkpoint_root,self.steer_plan)
-                if saved is None and self.steer_plan.get('resume_source'):
+                if checkpoint_each_step(self.steer_plan):
+                    restore_step_checkpoint_history(checkpoint_root,saved,self.steer_plan)
+                if saved is not None:
+                    self._configure_checkpoint_resume(int(saved.name.removeprefix('global_step_')))
+                elif self.steer_plan.get('resume_source'):
                     self.config.trainer.resume_mode='resume_path'
                     self.config.trainer.resume_from_path=str(ROOT/self.steer_plan['resume_source']['checkpoint'])
             with phase(self.log_folder,'checkpoint_load'):return super()._load_checkpoint()
+
+        def _configure_checkpoint_resume(self, step):
+            trainer = self.config.trainer
+            trainer.resume_mode = 'auto'
+            final_step = step >= self.total_training_steps
+            metrics = self.log_folder.parent / f'evaluation/metrics/step_{step}.json'
+            trainer.val_before_train = (trainer.test_freq > 0
+                and (final_step or step % trainer.test_freq == 0) and not metrics.is_file())
+            if final_step:
+                # veRL starts its epoch loop at this index after loading the checkpoint.
+                trainer.total_epochs = step // len(self.train_dataloader)
 
     class SteerTaskRunner(BaseTaskRunner):
         def run(self,config):
@@ -151,7 +194,7 @@ def task_runner_class():
             scorer=ScorerClient(plan)
             try:
                 # Warm frozen engines first and sleep them before student model
-                # initialization. All processes inherit the same two-card lease.
+                # initialization. All processes use the same whole-job lease.
                 scorer.start()
                 _,worker_group=self.add_actor_rollout_worker(config)
                 validate_config(config=config,use_reference_policy=False,use_critic=False)

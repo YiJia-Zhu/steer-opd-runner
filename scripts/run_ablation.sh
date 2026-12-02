@@ -33,7 +33,7 @@ SOURCE_MAX_TOKENS="${SOURCE_MAX_TOKENS:-16384}"
 SV_MAX_CONTEXT_LEN="${SV_MAX_CONTEXT_LEN:-2048}" # SV-training: read prompt+answer up to this limit, pool all retained answer tokens.
 REFERENCE_TEMPERATURE="${REFERENCE_TEMPERATURE:-1.0}"
 REFERENCE_TOP_P="${REFERENCE_TOP_P:-1.0}"
-PRESENCE_PENALTY="${PRESENCE_PENALTY:-2.0}" # Applies to teacher/student generation, including SV source answers.
+PRESENCE_PENALTY="${PRESENCE_PENALTY:-2.0}" # 教师参考回答的 presence penalty。
 # CONFIRM_TOP_N defaults to every selected family; both splits compare all eight when enabled.
 CANDIDATE_TENSOR_FORMAT="${CANDIDATE_TENSOR_FORMAT:-${CANDIDATE_TENSOR_COMPRESSION:-parquet_zstd}}" # parquet_zstd, npz_compressed, npz, pt, pt_gzip; old none/gzip accepted.
 HF_PARITY="${HF_PARITY:-0}"           # 0 = EasySteer-only startup; 1 = optional HF numerical comparison

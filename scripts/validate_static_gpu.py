@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Small EasySteer contract checks, with an optional separate HF comparison."""
 import argparse
-from steer_opd.generation_policy import presence_penalty
+from steer_opd.generation_policy import (DEFAULT_STUDENT_PRESENCE_PENALTY, REPETITION_DETECTION,
+    presence_penalty, student_sampling, vllm_repetition_detection)
 
 import torch
 
@@ -137,7 +138,8 @@ def run(job,role,backend):
                 from vllm.capture import SelectSpec
                 result=hs.capture(engine,[{'prompt_token_ids':r['prompt_token_ids']+r['token_ids']} for r in rows],
                     layers=capture_layers,dtype='bfloat16',steering=False,seed=42,
-                    presence_penalty=presence_penalty(job),
+                    presence_penalty=DEFAULT_STUDENT_PRESENCE_PENALTY if role=='student' else presence_penalty(job),
+                    repetition_detection=vllm_repetition_detection(),
                     per_prompt_selects=[SelectSpec(prompt_positions=list(range(len(r['prompt_token_ids'])-1,
                         len(r['prompt_token_ids'])+len(r['token_ids'])))) for r in rows])
                 if list(result.layer_ids)!=capture_layers or len(result.outputs)!=len(rows):
@@ -198,9 +200,10 @@ def run(job,role,backend):
             if role=='student':
                 # Native source sampling and frozen-prefix replay use the same actual tokens.
                 from vllm import SamplingParams
-                penalty=presence_penalty(job)
+                sampling=student_sampling()
                 outputs=engine.generate([{'prompt_token_ids':r['prompt_token_ids']} for r in rows],
-                    SamplingParams(max_tokens=8,temperature=1,seed=42,logprobs=16,presence_penalty=penalty,stop_token_ids=sorted(codec.eos)),
+                    SamplingParams(max_tokens=8,seed=42,logprobs=16,stop_token_ids=sorted(codec.eos),
+                                   repetition_detection=vllm_repetition_detection(),**sampling),
                     steering=False,use_tqdm=True)
                 source=[];replay_rows=[]
                 for row,out in zip(rows,outputs):
@@ -208,7 +211,8 @@ def run(job,role,backend):
                     source.append(extract_topk(record['token_ids'],sample.logprobs,16,codec.support_size))
                 replay=fixed_prefix_scores(engine,replay_rows,[False]*len(rows),include_sampled=True)
                 report['source_replay']=compare_scores(source,replay)
-                report['presence_penalty']=penalty
+                report['presence_penalty']=sampling['presence_penalty']
+                report['sampling']={**sampling,'repetition_detection':REPETITION_DETECTION}
             atomic_json(output/'report.json',report)
             store.commit([output/'report.json'])
         progress.finished_call(1);progress.mark_committed(1)

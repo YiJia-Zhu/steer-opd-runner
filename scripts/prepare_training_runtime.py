@@ -16,6 +16,7 @@ EVAL_PATCH = ROOT / 'runtime/training/evaluation_text.patch'
 BASELINE_PATCH = ROOT / 'runtime/baselines/native_training.patch'
 DYNAMIC_SV_PATCH = ROOT / 'runtime/training/dynamic_sv.patch'
 ACTOR_PATCH = ROOT / 'runtime/training/actor_linear_backward.patch'
+QUICK_PATCH = ROOT / 'runtime/training/quick_opd.patch'
 
 
 def contents(directory):
@@ -27,8 +28,9 @@ def contents(directory):
     }
 
 
-def prepare(*, baseline=False, dynamic_sv=False):
-    cache = ROOT / '.runtime' / ('baselines' if baseline else 'training')
+def prepare(*, baseline=False, dynamic_sv=False, quick=False):
+    cache_name = 'baselines' if baseline else 'training'
+    cache = ROOT / '.runtime' / ('quick_opd' if quick else cache_name)
     cache.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=cache) as temporary:
         build = Path(temporary) / 'build'
@@ -48,6 +50,8 @@ def prepare(*, baseline=False, dynamic_sv=False):
         if baseline or dynamic_sv:
             patches.append(ACTOR_PATCH)
             shutil.copyfile(ACTOR_PATCH.with_suffix('.py'), package / 'training' / 'actor_linear_backward.py')
+        if quick:
+            patches.append(QUICK_PATCH)
         for patch in patches:
             subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '--no-backup-if-mismatch',
                             '-s', '-p1', '-i', str(patch)], cwd=build, check=True)
@@ -75,5 +79,6 @@ if __name__ == '__main__':
     role = parser.add_mutually_exclusive_group()
     role.add_argument('--baseline', action='store_true')
     role.add_argument('--dynamic-sv', action='store_true')
+    parser.add_argument('--quick', action='store_true')
     args = parser.parse_args()
-    print(prepare(baseline=args.baseline, dynamic_sv=args.dynamic_sv))
+    print(prepare(baseline=args.baseline, dynamic_sv=args.dynamic_sv, quick=args.quick))

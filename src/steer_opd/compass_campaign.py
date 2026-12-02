@@ -176,7 +176,7 @@ def prepare_questions(cfg, codecs):
 
 
 def generation_job(cfg, codec, role, questions, *, source=False):
-    from steer_opd.generation_policy import presence_penalty
+    from steer_opd.generation_policy import static_generation_sampling
     if role not in ('teacher','student'):
         raise ValueError('Only teacher reference text and student source generation are supported')
     output = str(artifact_dir(cfg,'student' if source else 'teacher'))
@@ -186,8 +186,7 @@ def generation_job(cfg, codec, role, questions, *, source=False):
                 for q in questions]
     job = {**execution_policy(cfg), "model": cfg[role], "output": output, "requests": requests, "vector": None,
         "max_tokens": cfg["source_max_tokens"] if source else cfg["reference_max_tokens"],
-        "temperature": 1. if source else cfg["reference_temperature"], "top_p": 1. if source else cfg["reference_top_p"],
-        "presence_penalty": presence_penalty(cfg),
+        **static_generation_sampling(cfg,role),
         "seed": cfg["seed"], "support_size": codec.support_size, "gpu_memory_utilization": cfg["gpu_memory_utilization"],
         "logprobs": 16 if source else None, "head_dtype": "float32", "normalization": "native",
         "backend_version": 8, "metric_version": METRIC_VERSION, "matching_rule_version": RULE_VERSION,

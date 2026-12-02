@@ -20,6 +20,7 @@ export TORCH_EXTENSIONS_DIR="${STEER_OPD_ROOT}/.cache/torch_extensions"
 export FLASHINFER_WORKSPACE_BASE="${STEER_OPD_ROOT}"
 export TRITON_CACHE_DIR="${STEER_OPD_ROOT}/.cache/triton"
 export CUDA_CACHE_PATH="${STEER_OPD_ROOT}/.cache/cuda"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 # Match the pinned torch/vLLM cu130 build when the host has a different toolkit.
 export CUDA_HOME="${STEER_OPD_RUNTIME_PREFIX}/lib/python3.12/site-packages/nvidia/cu13"
 if [[ -n "${STEER_OPD_CUDA_HOME:-}" ]]; then

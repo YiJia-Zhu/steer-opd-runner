@@ -111,11 +111,13 @@ def run_evaluation(job):
     from steer_opd.stage_io import project
 
     require_execution_allowed(job)
-    from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH,presence_penalty
-    # Canonicalize the effective generation setting into the stage identity.
-    job={**job,'generation':{**job['generation'],
+    from steer_opd.generation_policy import (DEFAULT_MAX_GENERATION_LENGTH,REPETITION_DETECTION,
+        student_sampling,vllm_repetition_detection)
+    # Bind the effective student sampling policy before checking stage reuse.
+    sampling_defaults = student_sampling(job['generation'])
+    job={**job,'generation':{**sampling_defaults, **job['generation'],
          'max_tokens':job['generation'].get('max_tokens',DEFAULT_MAX_GENERATION_LENGTH),
-         'presence_penalty':presence_penalty(job['generation'])}}
+         'presence_penalty':sampling_defaults['presence_penalty'],'repetition_detection':dict(REPETITION_DETECTION)}}
     output = project(job["output"])
     model = project(job["model"])
     if "step_5_eval" not in output.parts:
@@ -154,8 +156,9 @@ def run_evaluation(job):
                       max_model_len=max_model_len, gpu_memory_utilization=job.get("gpu_memory_utilization", .75),
                       generation_config="vllm", hf_overrides={"head_dtype": "float32"})
         params = SamplingParams(n=16, seed=42, temperature=generation["temperature"],
-                                top_p=generation["top_p"], top_k=-1, max_tokens=generation["max_tokens"],
-                                presence_penalty=generation['presence_penalty'])
+                                top_p=generation["top_p"], top_k=generation["top_k"], max_tokens=generation["max_tokens"],
+                                presence_penalty=generation['presence_penalty'],
+                                repetition_detection=vllm_repetition_detection())
         # A single n=16 request per question supplies distinct random draws.
         # Repeating identical seed42 requests 16 times would repeat responses.
         outputs = llm.generate([{"prompt_token_ids": ids} for ids in prompts], params, use_tqdm=True)

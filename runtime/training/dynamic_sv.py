@@ -6,10 +6,30 @@ import torch
 
 from steer_opd.easysteer_extraction import capture_budgets
 from steer_opd.extraction import encode_answer
+from steer_opd.generation_policy import REPETITION_DETECTION, presence_penalty, vllm_repetition_detection
 from steer_opd.math_data import prompt_text
 
 
 PROTOCOL = 'teacher_space_student_minus_teacher_reference_per_step_v1'
+
+
+def reference_sampling(experiment, max_tokens):
+    config = experiment.get('teacher_reference_sampling')
+    if config is None:
+        config = {'temperature': 1., 'top_p': 1., 'top_k': -1,
+                  'presence_penalty': presence_penalty(experiment)}
+    temperature, top_p, top_k = (config[key] for key in ('temperature', 'top_p', 'top_k'))
+    if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
+        raise ValueError('Teacher reference temperature must be in [0, 2]')
+    if type(top_p) not in (int, float) or not 0 < top_p <= 1:
+        raise ValueError('Teacher reference top_p must be in (0, 1]')
+    if type(top_k) is not int or top_k < -1:
+        raise ValueError('Teacher reference top_k must be -1, 0, or a positive integer')
+    return {
+        'n': 1, 'temperature': float(temperature), 'top_p': float(top_p), 'top_k': top_k,
+        'presence_penalty': presence_penalty(config, require_explicit=True),
+        'seed': 42, 'max_tokens': max_tokens, 'repetition_detection': dict(REPETITION_DETECTION),
+    }
 
 
 def group_rollouts(rows, *, batch_size, rollout_n):
@@ -35,7 +55,8 @@ def generate_references(engine, codec, groups, sampling, *, max_model_len):
     if any(not ids or len(ids) + sampling['max_tokens'] > max_model_len for ids in prompts):
         raise ValueError('Dynamic SV teacher reference exceeds the teacher context')
     allowed = codec.valid_ids if codec.valid_ids != list(range(codec.support_size)) else None
-    params = SamplingParams(**sampling, stop_token_ids=sorted(codec.eos),
+    params = SamplingParams(**{**sampling, 'repetition_detection': vllm_repetition_detection()},
+                            stop_token_ids=sorted(codec.eos),
                             output_kind=RequestOutputKind.FINAL_ONLY, allowed_token_ids=allowed)
     outputs = engine.generate([{'prompt_token_ids': ids} for ids in prompts], params,
                               steering=False, use_tqdm=True)
@@ -76,6 +97,7 @@ def capture_answer_means(engine, tokenizer, student_tokenizer, groups, reference
                               hidden_size, 1, scheduler.max_num_batched_tokens)
     result = capture(engine, [{'prompt_token_ids': tokens} for _, tokens, _ in work],
                      max_tokens=1, layers=[layer], dtype='bfloat16', steering=False, seed=42,
+                     repetition_detection=vllm_repetition_detection(),
                      per_prompt_selects=[SelectSpec(prompt_positions=positions) for _, _, positions in work],
                      **budgets)
     if list(result.layer_ids) != [layer] or len(result.outputs) != len(work):

@@ -51,10 +51,10 @@ def provenance():
         'adaptations':{
             'models_data_and_loss':'Use the selected Qwen pair and one 1024-question pool for SV, overlap and OPD; S-T teacher SV and two discussed losses; no native-ID TopK KL or PPO clipping.',
             'gpu_count':'Shared two-card pool, student FSDP ranks (strategy=fsdp) and rollout TP1; teacher EasySteer TP2.',
-            'old_logprobs':'Reuse raw model scores at vLLM sampled tokens through the old-policy bypass. Presence-penalized sampling is distinct from these raw scores; retain sampled raw-model OPD and log actor/raw-rollout differences. No exact unpenalized on-policy KL claim or automatic PPO/IS/RS/centering.',
+            'old_logprobs':'Reuse raw model scores at vLLM sampled tokens through the old-policy bypass. Temperature and sampling cutoffs control generation; the sampled raw-model OPD loss and actor/raw-rollout diagnostics use the original model distribution.',
             'offload':'Explicit CPU offload and sleep acknowledgements are required for two-card sharing; actor param/optimizer offload=True instead of official False.',
             'teacher_dtype':'Preserve BF16 EasySteer teacher, not official FP32 FSDP teacher.',
-            'training_budget':'Use 32 questions x4 responses per step, at most 64 steps (two epochs), and evaluate/save every16 steps plus final; also evaluate step0.',
+            'training_budget':'Use 32 questions x4 responses per step, at most 64 steps (two epochs). Evaluate at step 0, every 16 steps and at the final step by default.',
             'generation_length':'User 2026-11-18 efficiency choice: max response length16384 for training rollouts and validation, instead of the official7168; prompt1024, student context17408, frozen scoring context24576.',
             'seed_and_logging':'Global seed42; each training question uses rollout seeds42,43,44,45, reused across questions and steps and assigned before worker dispatch; evaluation requests keep42. Local console; no global Ray stop or automatic remote logging.',
             'compatibility':'Use current pinned VERL public loss hook; actor gradient is the discussed sampled OPD surrogate, not the Rethinking TopK/PPO objective.',

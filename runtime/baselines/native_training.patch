@@ -39,8 +39,8 @@
      from steer_opd.training.scoring import validate_assets
      from steer_opd.training.sleep_engine import create_sleep_engine,FrozenEngineResidency
 @@ -50,11 +49,4 @@
-             tensor_parallel_size=2 if role=='teacher' else 1,memory=memory,batch_invariant=role=='student_anchor')
-     residency=FrozenEngineResidency(engine)
+             enforce_eager=teacher_tp1, disable_autotune=teacher_tp1, startup_seconds=startup_seconds)
+     residency=FrozenEngineResidency(engine,idle_state=frozen_idle_state(plan,role))
 -    vectors=None
 -    if role=='teacher':
 -        bank=torch.load(ROOT/s['sv_bank'],map_location='cpu',weights_only=True)
@@ -48,8 +48,8 @@
 -                   'alpha':s['alpha'],'layers':[s['teacher_layer']]}
 -        if s['operator']=='additive':condition['additive_scaling']='raw_mean_difference_v1'
 -        vectors,_=candidate_vectors(bank,{'id':'global'},condition)
-     with phase(logs,f'{role}_initial_sleep'):residency.sleep()
-     atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':'asleep','pid':os.getpid(),'plan_binding':plan['binding']})
+     with phase(logs,f'{role}_initial_sleep',idle_state=residency.idle_state):residency.sleep()
+     atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':residency.state,'pid':os.getpid(),'plan_binding':plan['binding']})
 @@ -85,8 +77,6 @@
                      raise ValueError('Native scoring context exceeded; never truncate a student trajectory silently')
                  usable=[i for i,r in enumerate(rows) if r['token_ids']];active=[rows[i] for i in usable]
@@ -153,10 +153,9 @@
 -    parser.add_argument('--alpha',type=float,default=.1);parser.add_argument('--sv-bank')
 +    parser.add_argument('--alpha',type=float,default=0.);parser.add_argument('--sv-bank')
 +    parser.add_argument('--sft-checkpoint', help='Initialize standard OPD with weights from a saved SFT model')
-     from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH,DEFAULT_PRESENCE_PENALTY
-     parser.add_argument('--presence-penalty',type=float,default=DEFAULT_PRESENCE_PENALTY,help='Generation penalty for training rollouts and validation; raw OPD/Top16 probabilities remain unwarped')
-@@ -304,5 +335,14 @@
-     else:plan['run_purpose']='formal_training'
+     from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH,DEFAULT_STUDENT_PRESENCE_PENALTY
+     parser.add_argument('--presence-penalty',type=float,default=DEFAULT_STUDENT_PRESENCE_PENALTY,help='Student generation penalty for training rollouts and validation; OPD and Top16 use raw model probabilities')
+@@ -305,4 +336,13 @@
 +    student_ready = True
 +    if args.sft_checkpoint:
 +        from steer_opd.sft_opd_baseline import bind_sft_student
@@ -226,20 +225,8 @@
 @@ -81,5 +81,6 @@
                  atomic_json(ROOT/self.steer_plan['output']/'metadata/formal_runtime_acceptance.json',{
                      'status':'passed','plan_binding':self.steer_plan['binding'],'actual_step':self.global_steps,
--                    'trajectories':len(rows),'loss_type':'traditional_opd','resource_mode':'shared_two_gpu',
-+                    'trajectories':len(rows),'loss_type':self.steer_plan['training_loss']['loss_type'],
-+                    'scoring_roles':self.scorer.roles,'teacher_steering':False,'resource_mode':'shared_two_gpu',
+-                    'trajectories':trajectories,'loss_type':'traditional_opd','resource_mode':self.steer_plan['resource_mode'],
++                    'trajectories':trajectories,'loss_type':self.steer_plan['training_loss']['loss_type'],
++                    'scoring_roles':self.scorer.roles,'teacher_steering':False,'resource_mode':self.steer_plan['resource_mode'],
                      'student_logprob_source':STUDENT_LOGPROB_SOURCE,
                      'validation_scope':'full-batch generation, scoring, handover and finite optimizer update',
-@@ -132,5 +133,10 @@
-                     self.config.trainer.resume_mode='resume_path'
-                     self.config.trainer.resume_from_path=str(ROOT/self.steer_plan['resume_source']['checkpoint'])
--            with phase(self.log_folder,'checkpoint_load'):return super()._load_checkpoint()
-+            with phase(self.log_folder,'checkpoint_load'):
-+                result = super()._load_checkpoint()
-+            if self.global_steps == self.total_training_steps:
-+                # A crash after the final save only needs the final evaluation.
-+                self.config.trainer.val_only = True
-+            return result
- 
-     class SteerTaskRunner(BaseTaskRunner):

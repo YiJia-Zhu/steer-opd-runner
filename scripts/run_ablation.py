@@ -43,10 +43,15 @@ def execute(cfg):
             return _execute(cfg,progress)
 
 
+def role_gpu_ids(cfg, role, fallback):
+    pools = cfg.get('gpu_pool_by_role')
+    return ','.join(map(str, pools[role])) if pools is not None else fallback
+
+
 def stage_runners(cfg,progress):
     run = project_path(cfg["run_dir"])
     engine_python = str(ROOT / cfg["engine_python"]) if cfg.get("engine_python") else sys.executable
-    def gpu(name,count,command,*,interpreter=None,stage_output=None,stage=3):
+    def gpu(name,count,command,*,role=None,interpreter=None,stage_output=None,stage=3):
         from run_on_idle_gpus import tee_process,process_ticks
         stage_root=project_path(cfg['step_dirs'][str(stage)]) if cfg.get('layout_version')==1 else run
         logroot=stage_root/'logs' if cfg.get('layout_version')==1 else run
@@ -81,7 +86,8 @@ def stage_runners(cfg,progress):
         attempt.mkdir(parents=True,exist_ok=True)
         launch=[sys.executable,str(ROOT/'scripts/run_on_idle_gpus.py'),'--count',str(count),
             '--max-project-gpus','2','--wait-seconds',str(cfg['gpu_wait_seconds']),'--run-dir',str(attempt)]
-        if os.environ.get('STEER_OPD_GPU_IDS'):launch+=['--gpu-ids',os.environ['STEER_OPD_GPU_IDS']]
+        gpu_ids = role_gpu_ids(cfg, role, os.environ.get('STEER_OPD_GPU_IDS'))
+        if gpu_ids:launch+=['--gpu-ids',gpu_ids]
         launch+=['--',*expected]
         with (attempt/'supervisor.log').open('xb') as log:
             child=subprocess.Popen(launch,cwd=ROOT,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)

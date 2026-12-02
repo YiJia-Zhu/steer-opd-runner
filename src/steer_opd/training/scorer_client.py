@@ -1,4 +1,4 @@
-"""Sleep/wake batch client inside the single already-admitted two-card pool."""
+"""Sleep/wake batch client using the GPU admission for the entire job."""
 import os
 import fcntl
 from pathlib import Path
@@ -16,7 +16,9 @@ from steer_opd.training.scoring import codecs_for_plan,prepare_request
 from steer_opd.training.scoring_request import SCHEMA as REQUEST_SCHEMA,write_request
 from steer_opd.training.telemetry import phase
 from steer_opd.training.retention import batch_root,reset_batch_workspace
-from steer_opd.retention import minimal,keep_model_history
+from steer_opd.training.sleep_engine import frozen_idle_state
+from steer_opd.retention import minimal
+from steer_opd.training.checkpoint_policy import keep_model_history
 
 
 class ScorerClient:
@@ -24,6 +26,7 @@ class ScorerClient:
         self.plan=plan;self.folder=ROOT/plan['output']/'scorer'
         self.codecs=codecs_for_plan(plan);self.process=None;self.log=None;self.lock=None
         self.roles=['teacher']+(['reference','student_anchor'] if plan['training_loss']['loss_type']=='compass_opd' else [])
+        self.idle_states={role:frozen_idle_state(plan,role) for role in self.roles}
         self.states={role:'unknown' for role in self.roles};self.shared_phase=False;self.start_ticks=None
         self.pending_request=None
 
@@ -31,9 +34,18 @@ class ScorerClient:
         if self.plan.get('scoring_request_schema') != REQUEST_SCHEMA:
             raise ValueError('Prepare a new training plan for array-backed scoring requests')
         admission=self.plan.get('shared_admission')
-        if (not admission or not admission.get('token')
-                or set(admission['gpu_ids'])!=set(self.plan['settings']['gpu_pool'])):
-            raise RuntimeError('Frozen scorers must inherit the one whole-job two-card admission')
+        settings=self.plan['settings']
+        teacher_gpu=settings.get('teacher_gpu')
+        expected=set(settings['gpu_pool'])
+        if teacher_gpu is not None:expected.add(teacher_gpu)
+        if not admission or not admission.get('token') or set(admission['gpu_ids'])!=expected:
+            raise RuntimeError('Frozen scorers must inherit the whole-job GPU admission')
+        scorer_uuids=admission['gpu_uuids']
+        if teacher_gpu is not None:
+            teacher_uuid=admission.get('teacher_gpu_uuid')
+            if teacher_uuid!=scorer_uuids[admission['gpu_ids'].index(teacher_gpu)]:
+                raise RuntimeError('Frozen scorer visibility must match the admitted teacher GPU')
+            scorer_uuids=[teacher_uuid]
         self.folder.mkdir(parents=True,exist_ok=True)
         self.lock=(self.folder/'client.lock').open('a');fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         service=(self.folder/'service.lock').open('a')
@@ -52,10 +64,10 @@ class ScorerClient:
         reset_batch_workspace(self.folder,self.plan)
         atomic_json(self.folder/'runtime_admission.json',admission)
         python=str(ROOT/'.venv-easysteer/bin/python');env=child_environment(python)
-        env.update(CUDA_VISIBLE_DEVICES=','.join(str(v) for v in admission['gpu_ids']),
+        if settings.get('student_vllm_runner') is not None:
+            env.pop('VLLM_USE_V2_MODEL_RUNNER', None)
+        env.update(CUDA_VISIBLE_DEVICES=','.join(scorer_uuids),
                    STEER_OPD_GPU_ADMISSION=admission['token'])
-        # No second idle-card admission: the outer training launcher owns both
-        # physical GPUs for VERL and all scoring subprocesses for the entire run.
         command=[python,'-m','steer_opd.training.scorer_service','--plan',str(planfile),'--folder',str(self.folder)]
         self.log=(self.folder/'supervisor.log').open('a')
         self.process=subprocess.Popen(command,cwd=ROOT,env=env,stdout=self.log,stderr=subprocess.STDOUT,start_new_session=True)
@@ -63,9 +75,10 @@ class ScorerClient:
         with phase(ROOT/self.plan['output']/'logs','frozen_scorer_service_initialization'):
             self._wait(lambda:(self.folder/'ready.json').exists(),timeout=2800)
         ready=read_json(self.folder/'ready.json')
-        if ready['plan_binding']!=self.plan['binding'] or ready['state']!='asleep' or ready['roles']!=self.roles:
-            raise ValueError('Frozen scoring engines did not all acknowledge initial sleep')
-        self.states={role:'asleep' for role in self.roles}
+        if (ready['plan_binding']!=self.plan['binding'] or ready['state']!=self.idle_states['teacher']
+                or ready['roles']!=self.roles):
+            raise ValueError('Frozen scoring engines did not all acknowledge their initial idle or sleeping state')
+        self.states=self.idle_states.copy()
 
     def _wait(self,predicate,*,timeout=None):
         started=time.monotonic()
@@ -76,8 +89,8 @@ class ScorerClient:
             time.sleep(.1)
 
     def ensure_asleep(self):
-        if any(v!='asleep' for v in self.states.values()):
-            raise RuntimeError('A frozen scorer has not acknowledged sleep; refuse student GPU work')
+        if self.states!=self.idle_states:
+            raise RuntimeError('A frozen scorer has not acknowledged its idle or sleeping state')
 
     def begin_shared_phase(self):
         self.ensure_asleep();self.shared_phase=True
@@ -96,7 +109,7 @@ class ScorerClient:
         path=self.folder/'acks'/f'{command_id}.json'
         with phase(ROOT/self.plan['output']/'logs',f'{role}_{action}_ack'):
             self._wait(path.exists)
-        result=read_json(path);expected='awake' if action=='wake' else 'asleep'
+        result=read_json(path);expected='awake' if action=='wake' else self.idle_states[role]
         if result!={'command_id':command_id,'state':expected,'role':role,'plan_binding':self.plan['binding']}:
             raise ValueError('Shared GPU handover acknowledgement changed')
         self.states[role]=expected

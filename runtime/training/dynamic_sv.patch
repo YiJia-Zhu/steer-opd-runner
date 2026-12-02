@@ -21,31 +21,29 @@
          if not 0 < self.learning_rate < 1:raise ValueError('Invalid learning rate')
          if self.score_max_model_len <= 1024 + self.max_response_length:
 @@ -88,4 +96,8 @@
- def build_verl_plan(experiment, settings=None, loss=None):
      settings, loss = settings or VerlSettings(), loss or TrainingLossConfig.from_experiment(experiment)
-+    from steer_opd.training.dynamic_sv import PROTOCOL
++    from steer_opd.training.dynamic_sv import PROTOCOL, reference_sampling
 +
 +    if loss.loss_type != 'traditional_opd':
 +        raise ValueError('Dynamic SV uses the traditional OPD loss')
-     base = training_output_dir(experiment,settings.run_name,PAIR)
-     source = Path(experiment.get('training_input_data_dir',experiment['input_data_dir']))
-@@ -113,4 +125,8 @@
+     dedicated = settings.teacher_gpu is not None
+     shared_four = settings.gpu_profile == SHARED_A100_3X3090_GPU_PROFILE
+     if (dedicated or shared_four) and loss.loss_type != 'traditional_opd':
+@@ -113,4 +125,6 @@
              'training_ids_sha256':digest(ids),'question_source_sha256':hashes[str(questions.relative_to(ROOT))],
              'automatic_evaluation': settings.monitor_evaluation, 'steering_role': 'teacher', 'direction': 'S-T',
 +            'sv_mode': 'dynamic', 'sv_protocol': PROTOCOL,
-+            'sv_reference_sampling': {'n': 1, 'temperature': 1., 'top_p': 1., 'top_k': -1,
-+                                      'presence_penalty': settings.presence_penalty, 'seed': 42,
-+                                      'max_tokens': settings.reference_max_tokens},
++            'sv_reference_sampling': reference_sampling(experiment, settings.reference_max_tokens),
              'granularity': 'global', 'gate': 'all', 'strength_policy': 'fixed',
              'student_rollout_steering': False, 'student_training_steering': False,
 @@ -125,5 +141,6 @@
-             'resource_mode':'shared_two_gpu',
+             'resource_mode':resource_mode,
              'gpu_admission':'single_admission_for_whole_pool',
 -            'phase_order':['student_rollout','student_rollout_logprob_reuse','frozen_scoring','student_update'],
 +            'phase_order':['student_rollout','teacher_reference_generation','teacher_sv_capture',
 +                           'dynamic_sv_teacher_scoring','student_update'],
              'on_policy': {'ppo_epochs': 1, 'optimizer_steps_per_rollout_batch': 1,
-                           'rollout_n': settings.rollout_n, 'temperature': 1., 'top_p': 1., 'top_k': -1,
+                           'rollout_n': settings.rollout_n, **student_sampling(deployment),
 @@ -145,5 +162,6 @@
                 ROOT/'src/steer_opd/easysteer_static.py', ROOT/'src/steer_opd/easysteer_worker.py',
                 ROOT/'scripts/run_on_idle_gpus.py', ROOT/'src/steer_opd/generation_policy.py',
@@ -67,13 +65,13 @@
      parser.add_argument('--alpha',type=float,default=.1);parser.add_argument('--sv-bank')
 +    parser.add_argument('--sv-max-context-len', type=int, default=2048,
 +                        help='Prompt plus answer context used to estimate the dynamic SV')
-     from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH,DEFAULT_PRESENCE_PENALTY
+     from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH,DEFAULT_STUDENT_PRESENCE_PENALTY
 +    parser.add_argument('--reference-max-tokens', type=int, default=VerlSettings.reference_max_tokens,
 +                        help='Maximum tokens per unsteered teacher reference answer')
-     parser.add_argument('--presence-penalty',type=float,default=DEFAULT_PRESENCE_PENALTY,help='Generation penalty for training rollouts and validation; raw OPD/Top16 probabilities remain unwarped')
+     parser.add_argument('--presence-penalty',type=float,default=DEFAULT_STUDENT_PRESENCE_PENALTY,help='Student generation penalty for training rollouts and validation; OPD and Top16 use raw model probabilities')
      parser.add_argument('--anchor-coef',type=float,default=.5)
 @@ -290,9 +295,10 @@
-         train_batch_size=args.batch_size if args.batch_size is not None else (2 if args.acceptance_run else 32),
+         train_batch_size=args.batch_size if args.batch_size is not None else (len(students) if args.acceptance_run else 32),
          total_steps=args.total_steps if args.total_steps is not None else (2 if args.acceptance_run else 64),teacher_layer=args.teacher_layer,
 -        operator=args.operator,alpha=args.alpha,
 +        operator=args.operator,alpha=args.alpha,sv_max_context_len=args.sv_max_context_len,
@@ -81,10 +79,10 @@
          presence_penalty=args.presence_penalty,gpu_wait_seconds=args.wait_seconds,
          monitor_evaluation=not args.acceptance_run,monitor_overlap=args.overlap_metrics,evaluation_freq=args.evaluation_freq,
          save_freq=args.save_freq,checkpoint_retention=args.checkpoint_retention,
--        run_name=args.run_name or f'verl_{args.loss}_st_T{args.teacher_layer}_{args.operator}{args.alpha:g}_pp{args.presence_penalty:g}_len{DEFAULT_MAX_GENERATION_LENGTH}_seed42_shared2_{"acceptance_minimal_v1" if args.acceptance_run else "formal_minimal_v1"}')
-+        run_name=args.run_name or f'verl_{args.loss}_dynamic_sv_T{args.teacher_layer}_{args.operator}{args.alpha:g}_pp{args.presence_penalty:g}_len{DEFAULT_MAX_GENERATION_LENGTH}_Tref{args.reference_max_tokens}_seed42_shared2_{"acceptance_minimal_v1" if args.acceptance_run else "formal_minimal_v1"}')
-     if args.sv_bank:settings=replace(settings,sv_bank=args.sv_bank)
-     loss=TrainingLossConfig(loss_type=args.loss,anchor_coef=args.anchor_coef,reference_model=args.reference_model)
+-        run_name=args.run_name or f'verl_{args.loss}_st_T{args.teacher_layer}_{args.operator}{args.alpha:g}_pp{args.presence_penalty:g}_len{DEFAULT_MAX_GENERATION_LENGTH}_seed42_{layout}_{"acceptance_minimal_v1" if args.acceptance_run else "formal_minimal_v1"}')
++        run_name=args.run_name or f'verl_{args.loss}_dynamic_sv_T{args.teacher_layer}_{args.operator}{args.alpha:g}_pp{args.presence_penalty:g}_len{DEFAULT_MAX_GENERATION_LENGTH}_Tref{args.reference_max_tokens}_seed42_{layout}_{"acceptance_minimal_v1" if args.acceptance_run else "formal_minimal_v1"}')
+     if settings.gpu_profile in MIXED_GPU_PROFILES and not args.plan_only:
+         check_a100_3090(pool,settings.gpu_profile)
 @@ -302,6 +308,11 @@
      if args.train_output_root:experiment['train_output_root']=args.train_output_root
      plan=build_verl_plan(experiment,settings,loss)
@@ -181,8 +179,8 @@
      from steer_opd.training.scoring import validate_assets
      from steer_opd.training.sleep_engine import create_sleep_engine,FrozenEngineResidency
 @@ -50,11 +52,9 @@
-             tensor_parallel_size=2 if role=='teacher' else 1,memory=memory,batch_invariant=role=='student_anchor')
-     residency=FrozenEngineResidency(engine)
+             enforce_eager=teacher_tp1, disable_autotune=teacher_tp1, startup_seconds=startup_seconds)
+     residency=FrozenEngineResidency(engine,idle_state=frozen_idle_state(plan,role))
 -    vectors=None
 -    if role=='teacher':
 -        bank=torch.load(ROOT/s['sv_bank'],map_location='cpu',weights_only=True)
@@ -195,8 +193,8 @@
 +        hidden_size = config.get('text_config', config)['hidden_size']
 +        student_tokenizer = AutoTokenizer.from_pretrained(ROOT / plan['tokenizer_paths']['student'],
 +                                                         local_files_only=True)
-     with phase(logs,f'{role}_initial_sleep'):residency.sleep()
-     atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':'asleep','pid':os.getpid(),'plan_binding':plan['binding']})
+     with phase(logs,f'{role}_initial_sleep',idle_state=residency.idle_state):residency.sleep()
+     atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':residency.state,'pid':os.getpid(),'plan_binding':plan['binding']})
 @@ -85,4 +85,17 @@
                      raise ValueError('Native scoring context exceeded; never truncate a student trajectory silently')
                  usable=[i for i,r in enumerate(rows) if r['token_ids']];active=[rows[i] for i in usable]
@@ -225,7 +223,7 @@
              with phase(self.log_folder,'teacher_scoring_phase',step=self.global_steps,trajectories=len(rows)):
                  with self.handover.frozen_scoring():scored=self.scorer.score(rows)
 @@ -83,5 +85,6 @@
-                     'trajectories':len(rows),'loss_type':'traditional_opd','resource_mode':'shared_two_gpu',
+                     'trajectories':trajectories,'loss_type':'traditional_opd','resource_mode':self.steer_plan['resource_mode'],
                      'student_logprob_source':STUDENT_LOGPROB_SOURCE,
 -                    'validation_scope':'full-batch generation, scoring, handover and finite optimizer update',
 +                    'sv_mode':'dynamic',

@@ -31,15 +31,14 @@ def runtime_key(python):
 
 
 def generation(cfg,role,questions,codec,model_id,runtime):
-    from steer_opd.generation_policy import presence_penalty
+    from steer_opd.generation_policy import static_generation_sampling
     source=role=='student'
     requests=[{'id':q['id'],'prompt':prompt_ids(codec.tokenizer,q['question'],cfg['enable_thinking']),
                'seed':42} for q in questions]
     return contract(role,{'requests':digest(requests),'model_content_id':model_id,'codec':codec_key(codec),
         'decode_cuda_graph':cfg.get('decode_cuda_graph',True),'head_dtype':'float32',
         'max_tokens':cfg['source_max_tokens'] if source else cfg['reference_max_tokens'],
-        'temperature':1. if source else cfg['reference_temperature'],
-        'top_p':1. if source else cfg['reference_top_p'],'top_k':-1,'presence_penalty':presence_penalty(cfg),
+        **static_generation_sampling(cfg,role),
         'seed':42,'dtype':'bfloat16','logprobs':16 if source else None,'normalization':'raw',
         'tensor_parallel_size':1 if source else cfg['teacher_gpus'],
         'gpu_memory_utilization':cfg['gpu_memory_utilization'],'batch_invariant':source,

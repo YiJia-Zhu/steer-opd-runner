@@ -5,11 +5,20 @@ import numpy as np
 
 from steer_opd.resumable_core import ROOT,atomic_json
 from steer_opd.training.telemetry import event
-from steer_opd.generation_policy import PRESENCE_FIELD, presence_penalty
+from steer_opd.generation_policy import PRESENCE_FIELD, REPETITION_DETECTION, student_sampling
 
 
 SEED_FIELD='steer_opd_rollout_seed'
 SEED_POLICY='train_per_question_rollout_slot_base42_eval42_v2'
+ROLLOUT_GROUP_FIELD = 'steer_opd_rollout_group'
+MAX_NEW_TOKENS_FIELD = 'steer_opd_max_new_tokens'
+
+
+def question_rollout_groups(question_ids):
+    """Keep every trajectory for a question in the same half of the batch."""
+    questions = list(dict.fromkeys(question_ids))
+    a100_questions = set(questions[(len(questions) + 1) // 2:])
+    return np.asarray([int(qid in a100_questions) for qid in question_ids], dtype=np.int64)
 
 
 def trajectory_seeds(step,count,*,batch_size,rollout_n,base_seed=42,validate=False):
@@ -41,13 +50,31 @@ class SeededRolloutManager:
             if len(allocations)!=s['train_batch_size'] or any(sorted(values)!=slots for values in allocations.values()):
                 raise ValueError('Each question must receive exactly one request for each rollout seed slot')
         batch.non_tensor_batch[SEED_FIELD]=seeds
-        penalty=presence_penalty(s)
+        sampling = student_sampling(s)
+        penalty = sampling['presence_penalty']
         batch.non_tensor_batch[PRESENCE_FIELD]=np.full(len(batch),penalty,dtype=np.float64)
         record={'status':'allocated','step':step,'kind':kind,'policy':SEED_POLICY,
             'plan_binding':self.plan['binding'],'base_seed':self.plan['seed'],
-            'seeds':seeds.tolist(),'question_ids':ids,'presence_penalty':penalty}
+            'seeds':seeds.tolist(),'question_ids':ids,**sampling,
+            'repetition_detection':REPETITION_DETECTION}
+        training_length = s.get('max_response_length')
+        evaluation_length = s.get('evaluation_max_response_length', training_length)
+        max_new_tokens = evaluation_length if validate else training_length
+        if max_new_tokens is not None:
+            record['max_new_tokens'] = max_new_tokens
+        if evaluation_length != training_length:
+            batch.non_tensor_batch[MAX_NEW_TOKENS_FIELD] = np.full(len(batch), max_new_tokens, dtype=np.int64)
+        routes = None
+        if s.get('split_a100_rollout'):
+            routes = question_rollout_groups(ids)
+            batch.non_tensor_batch[ROLLOUT_GROUP_FIELD] = routes
+            record['rollout_groups'] = routes.tolist()
         atomic_json(path,record)
         result=self.manager.generate_sequences(batch)
+        if routes is not None:
+            actual_routes = result.non_tensor_batch.get(ROLLOUT_GROUP_FIELD)
+            if actual_routes is None or not np.array_equal(actual_routes, routes):
+                raise ValueError('Rollout servers differ from the allocated question split')
         actual=result.non_tensor_batch.get(SEED_FIELD)
         if actual is None or not np.array_equal(np.asarray(actual,dtype=np.int64),seeds):
             raise ValueError('Actual per-request rollout seeds differ from the allocated trajectory order')
