@@ -17,30 +17,25 @@ from steer_opd.direction_bank import file_sha256
 from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH, REPETITION_DETECTION, vllm_repetition_detection
 from steer_opd.math_data import prompt_ids
 from steer_opd.resumable_core import atomic_json, digest, read_json
-from vllm.v1.sample.logits_processor.interface import LogitsProcessor
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
 
 SEED = 42
 TP = 2
 SAMPLING = {'temperature': 1.0, 'top_p': 1.0, 'top_k': -1, 'presence_penalty': 2.0,
             'max_tokens': DEFAULT_MAX_GENERATION_LENGTH, 'seed': SEED}
+LOGITS_PROCESSORS = ['run_dapo_teacher:TeacherVocabulary']
 
 
 class TeacherVocabulary(LogitsProcessor):
     """Match the EasySteer reference runner's contiguous tokenizer support."""
 
-    def __init__(self, vllm_config, device, is_pin_memory):
+    def __init__(self, vllm_config, req_states):
         self.limit = int(os.environ['STEER_OPD_DAPO_VOCAB_SUPPORT'])
 
-    def apply(self, logits):
+    def apply(self, logits, ctx):
         logits[..., self.limit:] = float('-inf')
         return logits
-
-    def is_argmax_invariant(self):
-        return False
-
-    def update_state(self, batch_update):
-        pass
 
 
 def prepare(args):
@@ -170,7 +165,7 @@ async def generate(args, rows, prompts, codec, config, stream, offsets, counts, 
             max_model_len=config['max_model_len'], gpu_memory_utilization=config['gpu_memory_utilization'],
             enable_prefix_caching=True, generation_config='vllm', seed=SEED,
             hf_overrides={'head_dtype': config['head_dtype']}, limit_mm_per_prompt={'image': 0, 'video': 0},
-            logits_processors=['run_dapo_teacher:TeacherVocabulary'],
+            logits_processors=LOGITS_PROCESSORS,
         ))
         params = SamplingParams(n=1, **SAMPLING, output_kind=RequestOutputKind.FINAL_ONLY,
                                 repetition_detection=vllm_repetition_detection(), stop_token_ids=sorted(codec.eos))
@@ -219,14 +214,20 @@ def main():
     if not 0 < args.gpu_memory_utilization < 1 or args.inflight < 1:
         parser.error('Invalid vLLM memory fraction or request buffer')
     os.environ['VLLM_WORKER_MULTIPROC_METHOD'] = 'spawn'
+    os.environ['VLLM_USE_V2_MODEL_RUNNER'] = '1'
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / 'run.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         rows, prompts, codec, config = prepare(args)
         if args.check:
             from vllm import SamplingParams
+            from vllm.v1.worker.gpu.sample.logits_processor.loader import (
+                build_custom_logits_processors_params_validator,
+            )
 
-            SamplingParams(**SAMPLING, repetition_detection=vllm_repetition_detection())
+            sampling_params = SamplingParams(**SAMPLING, repetition_detection=vllm_repetition_detection())
+            validate_params = build_custom_logits_processors_params_validator(LOGITS_PROCESSORS)
+            validate_params(sampling_params)
             return
         from torch.cuda import device_count
 
