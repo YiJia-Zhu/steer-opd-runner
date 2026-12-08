@@ -12,7 +12,7 @@ from contextlib import nullcontext
 
 import torch
 
-from steer_opd.easysteer_plugin import ALGORITHM, register
+from steer_opd.easysteer_plugin import ALGORITHM, DEFICIT_SLERP_ALGORITHM, NORM_ADD_ALGORITHM, register
 from steer_opd.operators import validate_operator
 from steer_opd.static_masks import selector_for_predictions
 
@@ -32,23 +32,42 @@ def require_easysteer_gpu(max_gpus=1):
 
 
 def build_spec(row, gates, vectors, *, operator="slerp", alpha=0.1, mode="fixed_prefix"):
-    validate_operator(operator, alpha if operator == "slerp" else 1.0)
+    if operator == "norm_add":
+        validate_operator("additive", alpha)
+    elif operator == "deficit_slerp":
+        validate_operator("slerp", alpha)
+    else:
+        validate_operator(operator, alpha if operator == "slerp" else 1.0)
     # The unsteered tail needs neither a selector nor direction materialization.
-    if operator == "slerp" and alpha == 0:
+    if operator in ("slerp", "norm_add", "deficit_slerp") and alpha == 0:
         return False
     clause = selector_for_predictions(row, gates, mode=mode)
     if clause is None:
         return False
+    require_easysteer()
+    from vllm.model_hooks.steering.api import ApplySpec, SteeringSpec, VectorSpec
+    from vllm.model_hooks.steering.payloads import ConceptPair, DirectionVector
+    if operator == "deficit_slerp":
+        h1 = {layer: pair[0] for layer, pair in vectors.items()}
+        h2 = {layer: pair[1] for layer, pair in vectors.items()}
+        active = {layer for layer in vectors if bool(torch.count_nonzero(h2[layer] - h1[layer]))}
+        if not active:
+            return False
+        payload = ConceptPair(h1={l: h1[l] for l in active}, h2={l: h2[l] for l in active})
+        return SteeringSpec(vectors=[VectorSpec(
+            data=payload, layers=sorted(active),
+            algorithm=DEFICIT_SLERP_ALGORITHM,
+            scale=alpha, normalize=False,
+            apply=ApplySpec(**clause), name=f"static-{row.get('key', row['id'])}")])
     vectors = {layer: value for layer, value in vectors.items() if bool(torch.count_nonzero(value))}
     if not vectors:
         return False
-    require_easysteer()
-    from vllm.model_hooks.steering.api import ApplySpec, SteeringSpec, VectorSpec
-    from vllm.model_hooks.steering.payloads import DirectionVector
+    algo = ALGORITHM if operator == "slerp" else (NORM_ADD_ALGORITHM if operator == "norm_add" else "direct")
+    scale = alpha if operator in ("slerp", "norm_add") else 1.0
     return SteeringSpec(vectors=[VectorSpec(
         data=DirectionVector(vectors), layers=list(vectors),
-        algorithm=ALGORITHM if operator == "slerp" else "direct",
-        scale=alpha if operator == "slerp" else 1.0, normalize=False,
+        algorithm=algo,
+        scale=scale, normalize=False,
         apply=ApplySpec(**clause), name=f"static-{row.get('key', row['id'])}")])
 
 
@@ -69,7 +88,7 @@ def engine_options(*,batch_invariant=False):
     # that process can deadlock in the V2 runner's pinned-memory torch.zeros.
     os.environ['VLLM_WORKER_MULTIPROC_METHOD']='spawn'
     os.environ['VLLM_BATCH_INVARIANT']='1' if batch_invariant else '0'
-    return {"enable_steer_vector":True,"steer_algorithms": ["direct", ALGORITHM], "steer_graph_mode": "split",
+    return {"enable_steer_vector":True,"steer_algorithms": ["direct", ALGORITHM, NORM_ADD_ALGORITHM, DEFICIT_SLERP_ALGORITHM], "steer_graph_mode": "split",
             "enable_prefix_caching": False}
 
 

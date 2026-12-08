@@ -1,12 +1,12 @@
 {
   "method": "static",
   "schedule": "formal",
-  "run_name": "opd_n1024_static_json_v1",
+  "run_name": "opd_n1024_static_json_v1_16k_single_gpu0_policy0",
   "train_output_root": "outputs",
   "gpu": {
-    "ids": [0, 1, 2, 3, 4],
-    "profile": "a100-4x3090",
-    "split_a100_rollout": true,
+    "ids": [0],
+    "profile": "single-gpu-shared",
+    "split_a100_rollout": false,
     "wait_seconds": 3600
   },
   "training": {
@@ -32,7 +32,7 @@
     "teacher_layer": 29,
     "bank": null,
     "preparation": {
-      "max_context_tokens": 2048,
+      "max_context_tokens": 24575,
       "teacher_max_response_tokens": 16384,
       "student_max_response_tokens": 16384,
       "teacher_presence_penalty": 2.0

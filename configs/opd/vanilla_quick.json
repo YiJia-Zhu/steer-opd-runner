@@ -1,7 +1,7 @@
 {
   "method": "vanilla",
   "schedule": "quick",
-  "run_name": "quick_vanilla_json_v1",
+  "run_name": "quick_vanilla_json_v1_math100_16k_single_gpu0_policy0",
   "train_output_root": "outputs",
   "student": "assets/models/Qwen3-4B",
   "teacher": "assets/models/Qwen3.5-35B-A3B",
@@ -13,9 +13,9 @@
   "retention_policy": "minimal_v1",
   "execution_hold": "awaiting_user_approval",
   "gpu": {
-    "ids": [0, 1, 2, 3, 4],
-    "profile": "a100-4x3090",
-    "split_a100_rollout": true,
+    "ids": [0],
+    "profile": "single-gpu-shared",
+    "split_a100_rollout": false,
     "wait_seconds": 3600
   },
   "training": {
@@ -40,7 +40,7 @@
     "max_response_tokens": 16384,
     "before_training": false,
     "every": 2,
-    "benchmarks": {"MATH-500": 30},
+    "benchmarks": {"MATH-500": 100},
     "samples_per_question": 1
   },
   "checkpoint": {"archive_every": 8, "retention": "all_models_latest_state_v1"}

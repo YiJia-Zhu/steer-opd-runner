@@ -1,4 +1,4 @@
-"""Explicit handover between VERL and frozen scorers on the same two GPUs."""
+"""Explicit handover between veRL and frozen scorers on shared GPUs."""
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -25,6 +25,32 @@ class SharedCheckpointManager:
         self.rollout_asleep=False  # A failed wake must not be mistaken for sleep.
         from steer_opd.training.telemetry import phase
         with phase(self.log_folder,'student_rollout_weight_sync'):return self.manager.update_weights(*args,**kwargs)
+
+
+class DeferredRolloutCheckpointManager(SharedCheckpointManager):
+    """Keep rollout asleep between single-GPU steps until a batch needs it."""
+
+    def __init__(self, manager, scorer, actor, log_folder=None):
+        super().__init__(manager, scorer, log_folder)
+        self.actor = actor
+        self.weight_request = None
+
+    def update_weights(self, global_steps=None):
+        self.scorer.ensure_asleep()
+        if not self.rollout_asleep:
+            raise RuntimeError('Cannot finish a single-GPU step while the student rollout is awake')
+        from steer_opd.training.telemetry import phase
+
+        with phase(self.log_folder, 'student_step_offload', step=global_steps):
+            self.actor.to('cpu', model=True, optimizer=True, grad=True)
+        self.weight_request = (global_steps,)
+
+    def ensure_rollout_ready(self):
+        self.scorer.ensure_asleep()
+        if self.rollout_asleep:
+            if self.weight_request is None:
+                raise RuntimeError('Student rollout needs a weight update before generation')
+            super().update_weights(*self.weight_request)
 
 
 class SharedPoolHandover:

@@ -1,7 +1,7 @@
 Frozen OPD training questions (1024, seed 42)
 
-This is the question subset used for Vanilla OPD and dynamic Steer-OPD.
-It preserves the original 100 questions and adds 924 mathematics questions.
+Vanilla OPD and dynamic Steer-OPD use these 1024 math questions selected from
+OpenThoughts3-1.2M.
 The packaged JSON files are byte-for-byte copies of the frozen training inputs.
 
 questions_source.json contains the questions and their identifiers. Its answer

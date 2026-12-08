@@ -12,7 +12,7 @@
          if len(rows)!=expected:raise ValueError(f'Incomplete benchmark: {relative}')
          sources[str(path.relative_to(ROOT))]=file_sha256(path)
 -        for i,row in enumerate(rows):
-+        for i,row in enumerate(rows[:30]):
++        for i,row in enumerate(rows[:100]):
              question=row[key];answer=str(row['answer']).strip()
              if not question or not answer:raise ValueError('Missing benchmark question or gold answer')
              if ' '.join(question.split()) in seen:
@@ -20,9 +20,9 @@
                  'extra_info':{'question_id':qid,'question':question,'split':'benchmark','benchmark':name}})
              counts[name]=counts.get(name,0)+1
 -    if len({r['extra_info']['question'] for r in records})!=530:raise ValueError('Duplicate benchmark questions')
-+    if len({r['extra_info']['question'] for r in records})!=30:raise ValueError('Duplicate benchmark questions')
++    if len({r['extra_info']['question'] for r in records})!=len(records):raise ValueError('Duplicate benchmark questions')
      return records,{'counts':counts,'sources':sources,'samples_per_question':1,
-+                    'selection':'first_30_in_file_order',
++                    'selection':'first_100_in_file_order',
                      'metric':'single_sample_accuracy','grader':'pinned_verl.math_verify',
                      'exact_question_overlap_with_sv_questions':0,'sv_question_count':len(training_questions),
 --- a/src/steer_opd/training/verl_plan.py
@@ -35,19 +35,43 @@
 +    learning_rate: float = 1e-5
      micro_batch_size: int = 1
      max_response_length: int = DEFAULT_MAX_GENERATION_LENGTH
-@@ -174,3 +174,7 @@
+@@ -157,8 +157,11 @@
+     questions = ROOT / source / 'questions_source.json'
+     original = read_json(questions)
+     ids=[q['id'] for q in original]
+-    if len(original)!=1024 or len(set(ids))!=1024:
+-        raise ValueError('Use the complete frozen 1024-question training pool with unique IDs')
++    filtered_quick = experiment.get('schedule') == 'quick' and experiment.get('filtered_training') is True
++    if len(set(ids)) != len(ids) or (not filtered_quick and len(ids) != 1024):
++        raise ValueError('Use the complete frozen 1024-question pool or a filtered quick pool with unique IDs')
++    if filtered_quick and len(ids) < settings.train_batch_size * settings.total_steps:
++        raise ValueError('Filtered quick training requires enough unique questions for both steps')
+     if len(original)%settings.train_batch_size:
+         raise ValueError('Training batch must divide the full question pool; never drop tail questions')
+     inputs=[questions]
+@@ -194,3 +197,5 @@
+         # Leave room for the sleeping student replica and its CUDA context on the A100.
+-        deployment['teacher_memory'] = 0.90 if single_gpu and loss.loss_type == 'compass_opd' else (0.92 if shared_four or settings.split_a100_rollout else 0.96)
++        deployment['teacher_memory'] = 0.90 if single_gpu and loss.loss_type == 'compass_opd' else (0.92 if shared_four or settings.split_a100_rollout else 0.96)
++        if experiment.get('gpu', {}).get('teacher_memory') is not None:
++            deployment['teacher_memory'] = float(experiment['gpu']['teacher_memory'])
+     if dedicated:
+@@ -209,1 +214,1 @@
+-            'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
++            'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':len(ids),
+@@ -253,3 +258,7 @@
      plan['rethinking_defaults']=provenance()
 +    plan['rethinking_defaults']['adaptations'].update(
-+        training_budget='Two updates with 32 questions and four responses per question. Evaluate the bare student on MATH-500 rows 0 through 29 at step 2.',
++        training_budget=f'Two updates with {settings.train_batch_size} questions and four responses per question. Evaluate the bare student on the first 100 MATH-500 rows in file order at step 2.',
 +        checkpoint_retention='Save the model and resume state at step 2.',
 +        learning_rate=f'Quick OPD uses {settings.learning_rate:g}.')
      if settings.gpu_profile in MIXED_GPU_PROFILES:
          adaptations = plan['rethinking_defaults']['adaptations']
-@@ -280,5 +284,5 @@
+@@ -413,5 +422,5 @@
              'data.val_files':[str(root/'data/benchmarks.parquet')],
              'data.validation_shuffle':False,
 -            'trainer.val_before_train':True,'trainer.test_freq':s['evaluation_freq'],
-+            'trainer.val_before_train':False,'trainer.test_freq':s['evaluation_freq'],
++            'trainer.val_before_train':False,'trainer.test_freq':(-1 if s['evaluation_freq']>s['total_steps'] else s['evaluation_freq']),
              'actor_rollout_ref.rollout.val_kwargs.n':1,
              'actor_rollout_ref.rollout.val_kwargs.do_sample':True,
 --- a/src/steer_opd/training/verl_entry.py
@@ -74,11 +98,14 @@
      if (frozen['binding'] != digest({k:v for k,v in frozen.items() if k != 'binding'})
              or hashlib.sha256(entry.read_bytes()).hexdigest() != frozen['implementation_sha256'][entries[0]]):
          raise ValueError('Frozen training plan or entry point changed')
-@@ -200,3 +200,3 @@
-     validate_plan(plan);s=plan['settings']
+@@ -201,3 +201,4 @@
 -    if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
-+    if (plan.get('run_purpose')!='quick_training' or s['total_steps']!=2
-             or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
+-            or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
+-            or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
++    if (plan.get('run_purpose')!='quick_training' or s['total_steps'] not in (2, 4, 6, 8)
++            or s['rollout_n']!=4 or not s['monitor_evaluation']
++            or plan.get('data_policy')!='all_train' or plan.get('train_questions', 0) < s['total_steps'] * s['train_batch_size']
++            or (plan['train_questions']==1024 and s['train_batch_size']!=32)
 @@ -259,4 +259,4 @@
 -    parser.add_argument('--evaluation-freq',type=int,default=16,help='Evaluate the bare student every N updates and at the final step')
 -    parser.add_argument('--save-freq',type=int,default=16,help='Archive model weights every N updates and at the final step')
@@ -98,17 +125,21 @@
 +        parser.error('Quick uses the initial student and resumes only from its own checkpoints')
      if args.execute_prepared:
          use_frozen_runtime(args.execute_prepared)
-@@ -314,6 +319,10 @@
+@@ -314,6 +319,9 @@
      if settings.gpu_profile in MIXED_GPU_PROFILES and not args.plan_only:
          check_a100_3090(pool,settings.gpu_profile)
      if args.sv_bank:settings=replace(settings,sv_bank=args.sv_bank)
-+    if (not settings.run_name.startswith('quick_') or settings.total_steps!=2
-+            or settings.train_batch_size!=32 or settings.evaluation_freq!=2
-+            or settings.save_freq<2):
-+        parser.error('Quick requires a quick_ run name, batch size 32, two steps, and evaluation and saving at step 2')
++    if (not settings.run_name.startswith('quick_') or settings.total_steps not in (2, 4, 6, 8)
++            or settings.evaluation_freq not in (settings.total_steps, settings.total_steps + 1) or settings.save_freq<2):
++        parser.error('Quick requires a quick_ run name, 2/4/6/8 steps, and evaluation at final step')
      loss=TrainingLossConfig(loss_type=args.loss,anchor_coef=args.anchor_coef,reference_model=args.reference_model)
      experiment=read_json(ROOT/args.config)
      if args.train_output_root:experiment['train_output_root']=args.train_output_root
+@@ -321,1 +329,3 @@
+-    plan=build_verl_plan(experiment,settings,loss)
++    if settings.train_batch_size != 32 and experiment.get('filtered_training') is not True:
++        parser.error('Quick requires batch size 32 unless using a filtered training pool')
++    plan=build_verl_plan(experiment,settings,loss)
 @@ -322,1 +331,1 @@
 -    else:plan['run_purpose']='formal_training'
 +    else:plan['run_purpose']='quick_training'

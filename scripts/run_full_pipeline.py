@@ -33,7 +33,7 @@ def parser():
     p.add_argument('--operator', choices=['slerp', 'additive'], default='slerp')
     p.add_argument('--alpha', type=float, default=.1)
     p.add_argument('--teacher-layer', type=int, default=29)
-    p.add_argument('--sv-max-context-len', type=int, default=2048)
+    p.add_argument('--sv-max-context-len', type=int, default=24575)
     p.add_argument('--question-count',type=int,choices=[1024],default=1024)
     p.add_argument('--batch-size',type=int,default=32)
     p.add_argument('--total-steps',type=int,default=64)
@@ -68,12 +68,12 @@ def frozen_input(relative, filename):
                             'mount output_remote or set the input path explicitly')
 
 
-def preparation(args):
+def preparation(args, *, teacher_tp=2):
     # One teacher S-T/global/all candidate, with the shared no-SV baseline.
     options = ['--teacher-ablation', '1', '--schemes', '5', '--data-policy','all_train',
                '--stop-after', 'panel', '--strength-policies', 'fixed']
     for name, value in {
-        'gpu-ids': args.gpu_ids, 'teacher-tp': 2, 'teacher-layer': args.teacher_layer,
+        'gpu-ids': args.gpu_ids, 'teacher-tp': teacher_tp, 'teacher-layer': args.teacher_layer,
         'operator': args.operator, 'alpha': args.alpha, 'sv-max-context-len': args.sv_max_context_len,
         'wait-seconds': args.wait_seconds, 'gpu-memory': args.prep_gpu_memory,
         'presence-penalty': args.presence_penalty, 'reference-max-tokens': args.reference_max_tokens,
@@ -94,8 +94,9 @@ def training_settings(args, cfg):
     # Build from the same options as preparation; never fall back to DEFAULT_BANK.
     if args.batch_size!=32 or not 1<=args.total_steps<=64:
         raise ValueError('The full pipeline uses 32 questions per step and at most 64 steps')
+    run_name = args.train_run_name or f"opd_{cfg['param_name']}_len{VerlSettings.max_response_length}"
     return VerlSettings(
-        gpu_pool=gpu_ids(args.gpu_ids), run_name=args.train_run_name or 'opd_' + cfg['param_name'],
+        gpu_pool=gpu_ids(args.gpu_ids), run_name=run_name,
         teacher_layer=args.teacher_layer, operator=args.operator, alpha=args.alpha,
         sv_bank=str(component_target(cfg, 'bank_teacher') / 'S-T_global.pt'),
         monitor_overlap=bool(args.overlap_metrics),
@@ -147,6 +148,7 @@ def training_command(args, cfg, settings, bank):
                '--loss', 'traditional_opd', '--gpu-ids', args.gpu_ids,
                '--wait-seconds', str(settings.gpu_wait_seconds),
                '--batch-size',str(settings.train_batch_size),'--total-steps',str(settings.total_steps),
+               '--max-response-length',str(settings.max_response_length),
                '--evaluation-freq',str(settings.evaluation_freq),
                '--save-freq',str(settings.save_freq),'--checkpoint-retention',settings.checkpoint_retention,
                '--run-name', settings.run_name, '--sv-bank', str(bank),

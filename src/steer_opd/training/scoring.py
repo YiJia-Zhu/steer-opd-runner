@@ -15,7 +15,7 @@ from steer_opd.training.rollout_logprobs import STOPPED_LENGTH_FIELD
 
 def codecs_for_plan(plan):
     paths = {**plan['tokenizer_paths']}
-    if plan['training_loss']['loss_type'] == 'compass_opd':
+    if plan['training_loss']['loss_type'] == 'compass_opd' or plan.get('p0_training'):
         paths['reference'] = plan['training_loss']['reference_model']
     return {role: ByteLevelCodec(AutoTokenizer.from_pretrained(ROOT/path, local_files_only=True))
             for role, path in paths.items()}
@@ -70,18 +70,27 @@ def batch_rows(batch):
 
 def prepare_request(plan, rows, codecs):
     settings=TrainingLossConfig(**plan['training_loss'])
+    p0_vanilla = plan.get('p0_training') and settings.loss_type == 'traditional_opd'
+    if p0_vanilla:
+        from dataclasses import replace
+        from steer_opd.training.p0_protocol import teacher_only_alignment
+        alignment_settings = replace(settings, loss_type='compass_opd')
+    else:
+        alignment_settings = settings
     prepared=[]
     for row in rows:
         expected=prompt_ids(codecs['student'].tokenizer,row['question'],enable_thinking=False)
         if expected!=row['prompt_token_ids']:
             raise ValueError('VERL student prompt differs from the frozen math/chat template')
-        alignment=training_alignment(row['token_ids'],codecs['student'],codecs['teacher'],settings=settings,
+        alignment=training_alignment(row['token_ids'],codecs['student'],codecs['teacher'],settings=alignment_settings,
                                      reference_codec=codecs.get('reference'),
                                      sampled_stop_id=row.get('sampled_stop_id'))
+        if p0_vanilla:
+            alignment = teacher_only_alignment(alignment)
         native={role:{'id':row['id'],'key':row['id'],
                 'prompt_token_ids':prompt_ids(codec.tokenizer,row['question'],enable_thinking=False),
                 'token_ids':alignment['native_response_ids'][role]}
-                for role,codec in codecs.items() if role!='student'}
+                for role,codec in codecs.items() if role in alignment['native_response_ids'] and role!='student'}
         if settings.loss_type=='compass_opd':
             native['student_anchor']={'id':row['id'],'key':row['id'],
                 'prompt_token_ids':row['prompt_token_ids'],'token_ids':row['token_ids']}

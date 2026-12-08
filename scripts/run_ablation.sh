@@ -30,7 +30,7 @@ GPU_MEMORY="${GPU_MEMORY:-0.75}"
 WAIT_SECONDS="${WAIT_SECONDS:-3600}"  # Maximum wait per GPU stage; 0 = fail if unavailable
 REFERENCE_MAX_TOKENS="${REFERENCE_MAX_TOKENS:-16384}"
 SOURCE_MAX_TOKENS="${SOURCE_MAX_TOKENS:-16384}"
-SV_MAX_CONTEXT_LEN="${SV_MAX_CONTEXT_LEN:-2048}" # SV-training: read prompt+answer up to this limit, pool all retained answer tokens.
+SV_MAX_CONTEXT_LEN="${SV_MAX_CONTEXT_LEN:-4096}" # SV-training: read prompt+answer up to this limit, pool all retained answer tokens.
 REFERENCE_TEMPERATURE="${REFERENCE_TEMPERATURE:-1.0}"
 REFERENCE_TOP_P="${REFERENCE_TOP_P:-1.0}"
 PRESENCE_PENALTY="${PRESENCE_PENALTY:-2.0}" # 教师参考回答的 presence penalty。

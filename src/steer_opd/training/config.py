@@ -10,6 +10,7 @@ from steer_opd.resumable_core import ROOT
 ALIGNMENT = 'compass_a4_shared_text_span_mean_native_logp_v1'
 TERMINAL_EOS_POLICY = 'sampled_terminal_eos_same_marker_v1'
 DEFAULT_REFERENCE = 'assets/models/Qwen3.5-0.8B'
+MASKED_QUESTION = 'Solve the following math problem.'
 
 
 @dataclass(frozen=True)
@@ -20,8 +21,8 @@ class TrainingLossConfig:
     alignment: str = ALIGNMENT
 
     def __post_init__(self):
-        if self.loss_type not in ('traditional_opd', 'compass_opd'):
-            raise ValueError('loss_type must be traditional_opd or compass_opd')
+        if self.loss_type not in ('traditional_opd', 'compass_opd', 'self_contrastive_opd'):
+            raise ValueError('loss_type must be traditional_opd, compass_opd, or self_contrastive_opd')
         if (isinstance(self.anchor_coef, bool) or not isinstance(self.anchor_coef, (int, float))
                 or not math.isfinite(self.anchor_coef) or self.anchor_coef < 0):
             raise ValueError('anchor_coef must be finite and nonnegative')

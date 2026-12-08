@@ -16,8 +16,7 @@ from importlib.util import find_spec
 from steer_opd.resumable_core import ROOT, atomic_json, digest, read_json
 from steer_opd.training.config import TrainingLossConfig
 from steer_opd.training.rollout_logprobs import SOURCE as STUDENT_LOGPROB_SOURCE
-from steer_opd.training.verl_plan import (DEDICATED_GPU_PROFILES,MIXED_GPU_PROFILES,SHARED_GPU_MODE,
-    SHARED_A100_3X3090_GPU_PROFILE,
+from steer_opd.training.verl_plan import (DEDICATED_GPU_PROFILES,MIXED_GPU_PROFILES,SHARED_GPU_MODE,SINGLE_GPU_PROFILE,
     VERL_ARCHIVE_SHA256,VERL_REVISION,VERL_SOURCE,VerlSettings,build_verl_plan,gpu_ids,verl_overrides)
 
 
@@ -97,6 +96,9 @@ def prepare_data(plan):
     if plan.get('evaluation'):
         from steer_opd.training.benchmarks import benchmark_rows
         records,evaluation=benchmark_rows(list(questions.values()))
+        if plan.get('p0_training'):
+            from steer_opd.training.p0_protocol import evaluation_rows
+            records, evaluation = evaluation_rows(records, evaluation)
         if evaluation!=plan['evaluation']:raise ValueError('Frozen benchmark identities changed')
         path=root/'data/benchmarks.parquet';frame=pd.DataFrame(records)
         if path.exists():
@@ -266,12 +268,14 @@ def main():
     mode.add_argument('--acceptance-run',action='store_true',help='Run exactly two small real OPD batches and save a checkpoint')
     parser.add_argument('--bootstrap-source',action='store_true')
     parser.add_argument('--config',default='configs/ablation.json')
-    parser.add_argument('--loss',choices=['traditional_opd','compass_opd'],default='traditional_opd')
+    parser.add_argument('--loss',choices=['traditional_opd','compass_opd','self_contrastive_opd'],default='traditional_opd')
     parser.add_argument('--gpu-ids',default='0,1',help='Physical GPU IDs in profile order, A100 first for a mixed profile')
-    parser.add_argument('--gpu-profile', choices=MIXED_GPU_PROFILES,
-                        help='Use A100 for teacher TP1 and FSDP2 CPU offload for student training')
+    parser.add_argument('--gpu-profile', choices=(*MIXED_GPU_PROFILES, SINGLE_GPU_PROFILE),
+                        help='Choose a mixed card layout or share a single GPU with CPU offload')
     parser.add_argument('--student-vllm-runner', choices=('v1','v2'),
                         help='Override the student vLLM model runner for this frozen run')
+    parser.add_argument('--rollout-memory', type=float, default=VerlSettings.rollout_memory,
+                        help='GPU memory fraction for student vLLM only')
     parser.add_argument('--student-vllm-sync-scheduling',action='store_true',
                         help='Disable asynchronous scheduling in student vLLM')
     parser.add_argument('--student-rollout-exclude-gpus',type=gpu_ids,default=(),
@@ -304,8 +308,8 @@ def main():
     parser.add_argument('--resume-from')
     parser.add_argument('--learning-rate', type=float, default=VerlSettings.learning_rate)
     parser.add_argument('--max-response-length', type=int, default=VerlSettings.max_response_length)
-    parser.add_argument('--evaluation-max-response-length', type=int,
-                        help='Maximum new tokens for bare-student evaluation; defaults to the training rollout limit')
+    parser.add_argument('--evaluation-max-response-length', type=int, default=DEFAULT_MAX_GENERATION_LENGTH,
+                        help='Maximum new tokens for bare-student evaluation (default: %(default)s)')
     parser.add_argument('--plan-only', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--execute-prepared',help=argparse.SUPPRESS)
     parser.add_argument('--formal-start',action='store_true',help=argparse.SUPPRESS)
@@ -352,8 +356,13 @@ def main():
     pool=gpu_ids(args.gpu_ids)
     dedicated=args.gpu_profile in DEDICATED_GPU_PROFILES
     students=pool[1:] if dedicated else pool
-    layout=f'dedicated{len(pool)}' if dedicated else 'shared4' if args.gpu_profile==SHARED_A100_3X3090_GPU_PROFILE else 'shared2'
+    layout=f'dedicated{len(pool)}' if dedicated else f'shared{len(pool)}'
+    if args.gpu_profile == SINGLE_GPU_PROFILE:
+        layout += '_policy0'
+    if args.rollout_memory != VerlSettings.rollout_memory:
+        layout += f'_rollout{args.rollout_memory:g}'
     settings=VerlSettings(gpu_pool=students, gpu_profile=args.gpu_profile, teacher_gpu=pool[0] if dedicated else None,
+        rollout_memory=args.rollout_memory,
         student_vllm_runner=args.student_vllm_runner,
         student_vllm_sync_scheduling=args.student_vllm_sync_scheduling,
         student_rollout_exclude_gpus=args.student_rollout_exclude_gpus,
@@ -369,7 +378,7 @@ def main():
         presence_penalty=args.presence_penalty,gpu_wait_seconds=args.wait_seconds,
         monitor_evaluation=not args.acceptance_run,monitor_overlap=args.overlap_metrics,evaluation_freq=args.evaluation_freq,
         save_freq=args.save_freq,checkpoint_retention=args.checkpoint_retention,
-        run_name=args.run_name or f'verl_{args.loss}_st_T{args.teacher_layer}_{args.operator}{args.alpha:g}_pp{args.presence_penalty:g}_len{DEFAULT_MAX_GENERATION_LENGTH}_seed42_{layout}_{"acceptance_minimal_v1" if args.acceptance_run else "formal_minimal_v1"}')
+        run_name=args.run_name or f'verl_{args.loss}_st_T{args.teacher_layer}_{args.operator}{args.alpha:g}_pp{args.presence_penalty:g}_len{args.max_response_length}_seed42_{layout}_{"acceptance_minimal_v1" if args.acceptance_run else "formal_minimal_v1"}')
     if settings.gpu_profile in MIXED_GPU_PROFILES and not args.plan_only:
         check_a100_3090(pool,settings.gpu_profile)
     if args.sv_bank:settings=replace(settings,sv_bank=args.sv_bank)

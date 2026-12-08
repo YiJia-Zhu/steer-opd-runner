@@ -57,8 +57,8 @@ def main():
     parser.add_argument('command',nargs=argparse.REMAINDER);args=parser.parse_args()
     students=gpu_ids(args.gpu_ids)
     dedicated=args.teacher_gpu is not None
-    if len(students) not in (2,4):
-        raise ValueError('Use two or four student GPUs, with an optional dedicated teacher GPU')
+    if len(students) not in ((2, 4) if dedicated else (1, 2, 4)):
+        raise ValueError('Use one, two or four shared GPUs, or two or four student GPUs with a dedicated teacher')
     pool=list(gpu_ids((args.teacher_gpu,*students)) if dedicated else students)
     command=args.command[1:] if args.command[:1]==['--'] else args.command
     if not command:raise ValueError('Missing training command')
@@ -74,7 +74,7 @@ def main():
     def interrupted(signum,frame):raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM,interrupted)
     try:
-        queue_phase={2:'queue_for_two_idle_gpus',3:'queue_for_three_idle_gpus',4:'queue_for_four_idle_gpus',
+        queue_phase={1:'queue_for_one_idle_gpu',2:'queue_for_two_idle_gpus',3:'queue_for_three_idle_gpus',4:'queue_for_four_idle_gpus',
                      5:'queue_for_five_idle_gpus'}[len(pool)]
         with phase(logs,queue_phase,gpu_ids=pool):
             while True:

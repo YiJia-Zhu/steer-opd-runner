@@ -1,0 +1,15 @@
+{
+  "student": "assets/models/Qwen3-4B",
+  "teacher": "assets/models/Qwen3.5-35B-A3B",
+  "tokenizer_paths": {
+    "student": "assets/models/Qwen3-4B",
+    "teacher": "assets/metadata/Qwen3.5-35B-A3B"
+  },
+  "input_data_dir": "data/opd/n1024_all_train_seed42_v1",
+  "train_output_root": "outputs",
+  "retention_policy": "minimal_v1",
+  "p0_training": {
+    "gold": "ref/sources/sft_math_reference_answers.json",
+    "alignment": "spans"
+  }
+}

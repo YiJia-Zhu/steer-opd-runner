@@ -6,7 +6,7 @@ from steer_opd.training.losses import distillation_loss
 from steer_opd.training.rollout_logprobs import bind_old_log_probs,difference_sums
 
 
-def attach_advantages(batch, scored, settings=None):
+def attach_advantages(batch, scored, settings=None, *, training_masks=None):
     """Bind frozen scorer outputs to exact generated IDs, then mask native positions.
 
     old_log_probs reuse the exact vLLM observed-token probabilities.
@@ -17,6 +17,10 @@ def attach_advantages(batch, scored, settings=None):
     tensors = batch.batch
     response = tensors['responses']
     original_mask = tensors['response_mask'].bool()
+    if training_masks is not None:
+        if training_masks.shape != original_mask.shape or training_masks.dtype != torch.bool:
+            raise ValueError('The training mask must match the batch response positions')
+        original_mask = original_mask & training_masks.to(original_mask.device)
     lengths = tensors['attention_mask'][:, -response.shape[1]:].sum(-1).tolist()
     if len(scored) != len(response):raise ValueError('Scorer reply changed batch size')
     advantage = torch.zeros_like(tensors['old_log_probs'])
@@ -26,12 +30,17 @@ def attach_advantages(batch, scored, settings=None):
         ids = response[i, :length].tolist()
         if reply['alignment']['source_token_ids'] != ids:
             raise ValueError('Scorer response is not bound to actual student rollout IDs')
-        if not any(reply['alignment']['alignment_mask']):
+        valid = reply['alignment']['alignment_mask']
+        if training_masks is not None:
+            valid = [aligned and allowed for aligned, allowed in
+                     zip(valid, original_mask[i, :length].tolist(), strict=True)]
+        if not any(valid):
             counts.append(0)
             continue
         result = distillation_loss(reply['alignment'], tensors['old_log_probs'][i, :length],
             reply['teacher_logps'], settings=settings, reference_logps=reply.get('reference_logps'),
-            student_anchor_logps=reply.get('student_anchor_logps'), response_mask=original_mask[i, :length])
+            student_anchor_logps=reply.get('student_anchor_logps'),
+            contrastive_logps=reply.get('contrastive_logps'), response_mask=original_mask[i, :length])
         advantage[i, :length] = result.advantages.to(advantage)
         effective[i, :length] = result.alignment_mask.to(effective.device)
         counts.append(result.valid_tokens)

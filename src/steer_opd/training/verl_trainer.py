@@ -1,10 +1,11 @@
-"""Synchronous shared-two-GPU VERL extension; optimizer/checkpointing stay upstream."""
+"""Synchronous shared-GPU veRL extension; optimizer/checkpointing stay upstream."""
 from steer_opd.resumable_core import ROOT,atomic_json
 from steer_opd.training.config import TrainingLossConfig
 from steer_opd.training.verl_adapter import attach_advantages,verl_loss,register_token_reward_direct
 from steer_opd.training.scoring import batch_rows
 from steer_opd.training.scorer_client import ScorerClient
-from steer_opd.training.shared_pool import SharedCheckpointManager,SharedPoolHandover
+from steer_opd.training.shared_pool import DeferredRolloutCheckpointManager,SharedCheckpointManager,SharedPoolHandover
+from steer_opd.training.verl_plan import SINGLE_GPU_MODE
 from steer_opd.training.telemetry import phase,event
 from steer_opd.training.rollout_logprobs import SOURCE as STUDENT_LOGPROB_SOURCE,bind_old_log_probs
 from steer_opd.generation_policy import validate_training_sampling_policy
@@ -51,11 +52,22 @@ def task_runner_class():
                 from steer_opd.training.rollout_routes import configure_rollout_routes
                 configure_rollout_routes(self.llm_server_manager,self.steer_plan,self.log_folder)
             from steer_opd.training.rollout_seeds import SeededRolloutManager
-            self.async_rollout_manager=SeededRolloutManager(self.async_rollout_manager,self.steer_plan)
-            # Upstream ends init_workers with all student rollout replicas asleep.
-            self.checkpoint_manager=SharedCheckpointManager(self.checkpoint_manager,self.scorer,self.log_folder)
+            self.single_gpu = self.steer_plan['resource_mode'] == SINGLE_GPU_MODE
+            prepare_generation = None
+            if self.single_gpu:
+                self.checkpoint_manager = DeferredRolloutCheckpointManager(
+                    self.checkpoint_manager, self.scorer, self.actor_rollout_wg, self.log_folder)
+                prepare_generation = self.checkpoint_manager.ensure_rollout_ready
+            else:
+                self.checkpoint_manager = SharedCheckpointManager(self.checkpoint_manager, self.scorer, self.log_folder)
+            self.async_rollout_manager = SeededRolloutManager(
+                self.async_rollout_manager, self.steer_plan, prepare_generation=prepare_generation)
             self.handover=SharedPoolHandover(self.actor_rollout_wg,self.checkpoint_manager,self.scorer,
                 ROOT/self.steer_plan['output']/'logs/shared_gpu_handover.jsonl')
+            if protocol := self.steer_plan.get('p0_training'):
+                from steer_opd.training.p0_protocol import gold_answers
+                questions = ROOT / self.steer_plan['input_data_dir'] / 'questions_source.json'
+                self.p0_gold = {row['id']: row['gold'] for row in gold_answers(questions, ROOT / protocol['gold'])}
             with phase(self.log_folder,'student_initial_offload'):
                 self.actor_rollout_wg.to('cpu',model=True,optimizer=True,grad=True)
 
@@ -76,7 +88,14 @@ def task_runner_class():
             if self.overlap_monitor is not None:
                 with phase(self.log_folder,'cpu_top16_overlap',step=self.global_steps):
                     overlap_metrics=self.overlap_monitor.compute(batch,rows,scored,self.global_steps)
-            attach_advantages(batch,scored,TrainingLossConfig(**self.steer_plan['training_loss']))
+            masks = None
+            if protocol := self.steer_plan.get('p0_training'):
+                from steer_opd.training.p0_protocol import training_masks
+                with phase(self.log_folder, 'cpu_p0_rollout_health', step=self.global_steps):
+                    masks, counts = training_masks(batch, rows, scored, self.scorer.codecs['student'],
+                                                    self.p0_gold, protocol['alignment'])
+                event(self.log_folder, 'p0_rollout_health', step=self.global_steps, **counts)
+            attach_advantages(batch,scored,TrainingLossConfig(**self.steer_plan['training_loss']), training_masks=masks)
             self.handover.require_student()
             with phase(self.log_folder,'student_update',step=self.global_steps,
                        valid_tokens=batch.meta_info['steer_opd_valid_tokens']):
@@ -107,11 +126,18 @@ def task_runner_class():
         def _validate(self,merged=False):
             self.handover.require_student()
             with phase(self.log_folder,'bare_student_benchmark_evaluation',step=self.global_steps):
-                metrics=super()._validate(merged=merged)
+                try:
+                    metrics=super()._validate(merged=merged)
+                finally:
+                    if self.single_gpu:
+                        self.checkpoint_manager.sleep_replicas()
             if not merged:
                 for name in ('MATH-500','AIME2025'):
                     key=f'val-core/steer_eval_{name}/acc/mean@1'
                     if key in metrics:metrics[f'eval/{name}/acc']=metrics[key]
+                if self.steer_plan.get('p0_training'):
+                    # AIME has exactly 16 independent, uniquely keyed rows per original question.
+                    metrics['eval/AIME2025/avg@16'] = metrics['eval/AIME2025/acc']
                 metrics=serializable_metrics(metrics)
                 atomic_json(ROOT/self.steer_plan['output']/f'evaluation/metrics/step_{self.global_steps}.json',metrics)
             return metrics

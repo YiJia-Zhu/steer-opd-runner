@@ -55,7 +55,7 @@ def provenance():
             'offload':'Explicit CPU offload and sleep acknowledgements are required for two-card sharing; actor param/optimizer offload=True instead of official False.',
             'teacher_dtype':'Preserve BF16 EasySteer teacher, not official FP32 FSDP teacher.',
             'training_budget':'Use 32 questions x4 responses per step, at most 64 steps (two epochs). Evaluate at step 0, every 16 steps and at the final step by default.',
-            'generation_length':'User 2026-11-18 efficiency choice: max response length16384 for training rollouts and validation, instead of the official7168; prompt1024, student context17408, frozen scoring context24576.',
+            'generation_length':'Default training rollouts and bare-student evaluation both use up to 16384 new tokens. Prompt limit 1024, default frozen scoring context 24576.',
             'seed_and_logging':'Global seed42; each training question uses rollout seeds42,43,44,45, reused across questions and steps and assigned before worker dispatch; evaluation requests keep42. Local console; no global Ray stop or automatic remote logging.',
             'compatibility':'Use current pinned VERL public loss hook; actor gradient is the discussed sampled OPD surrogate, not the Rethinking TopK/PPO objective.',
             'checkpoint_retention':'Keep every saved model; only the latest save retains optimizer/scheduler/RNG/dataloader state. Save every16 steps/final per user choice instead of the official20. Durable full and model receipts precede old-state retirement; disable upstream eager pruning.',

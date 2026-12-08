@@ -30,7 +30,8 @@ def trajectory_seeds(step,count,*,batch_size,rollout_n,base_seed=42,validate=Fal
 
 
 class SeededRolloutManager:
-    def __init__(self,manager,plan):self.manager=manager;self.plan=plan
+    def __init__(self,manager,plan,*,prepare_generation=None):
+        self.manager=manager;self.plan=plan;self.prepare_generation=prepare_generation
 
     def __getattr__(self,key):return getattr(self.manager,key)
 
@@ -39,6 +40,12 @@ class SeededRolloutManager:
         step=int(batch.meta_info.get('global_steps',-1));s=self.plan['settings']
         seeds=trajectory_seeds(step,len(batch),batch_size=s['train_batch_size'],
             rollout_n=s['rollout_n'],base_seed=self.plan['seed'],validate=validate)
+        if validate and self.plan.get('p0_training'):
+            from steer_opd.training.p0_protocol import AIME_SAMPLES
+            slots = [info['eval_sample_index'] for info in batch.non_tensor_batch['extra_info']]
+            if any(type(slot) is not int or not 0 <= slot < AIME_SAMPLES for slot in slots):
+                raise ValueError('Invalid P0 evaluation seed slot')
+            seeds += np.asarray(slots, dtype=seeds.dtype)
         root=ROOT/self.plan['output'];kind='eval' if validate else 'train'
         path=root/f'metadata/rollout_seeds/{kind}_step_{step:06d}.json'
         ids=[str(info.get('question_id',info.get('index',i)))
@@ -70,6 +77,8 @@ class SeededRolloutManager:
             batch.non_tensor_batch[ROLLOUT_GROUP_FIELD] = routes
             record['rollout_groups'] = routes.tolist()
         atomic_json(path,record)
+        if self.prepare_generation is not None:
+            self.prepare_generation()
         result=self.manager.generate_sequences(batch)
         if routes is not None:
             actual_routes = result.non_tensor_batch.get(ROLLOUT_GROUP_FIELD)

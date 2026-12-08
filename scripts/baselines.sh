@@ -20,14 +20,14 @@ VANILLA_ACTOR_ACTIVATION_OFFLOAD="${VANILLA_ACTOR_ACTIVATION_OFFLOAD:-1}"
 VANILLA_KEEP_TEACHER_RESIDENT="${VANILLA_KEEP_TEACHER_RESIDENT:-0}"
 WAIT_SECONDS="${WAIT_SECONDS:-3600}"
 TRAIN_OUTPUT_ROOT="${TRAIN_OUTPUT_ROOT:-outputs}"
-VANILLA_RUN_NAME="${VANILLA_RUN_NAME:-${TRAIN_RUN_NAME:-opd_n1024_vanilla_seed42_v1}}"
-COMPASSOPD_RUN_NAME="${COMPASSOPD_RUN_NAME:-opd_n1024_compassopd_seed42_v1}"
+VANILLA_RUN_NAME="${VANILLA_RUN_NAME:-${TRAIN_RUN_NAME:-opd_n1024_vanilla_seed42_v1_16k}}"
+COMPASSOPD_RUN_NAME="${COMPASSOPD_RUN_NAME:-opd_n1024_compassopd_seed42_v1_16k}"
 if [[ -n "${SFT_DATA_DIR:-}" ]]; then
     SFT_RUN_NAME="${SFT_RUN_NAME:-sft_n4096_correct_seed42_v1}"
 else
     SFT_RUN_NAME="${SFT_RUN_NAME:-sft_n1024_correct_seed42_v1}"
 fi
-SFT_OPD_RUN_NAME="${SFT_OPD_RUN_NAME:-opd_from_sft32_seed42_v1}"
+SFT_OPD_RUN_NAME="${SFT_OPD_RUN_NAME:-opd_from_sft32_seed42_v1_16k}"
 SFT_OPD_CHECKPOINT="${SFT_OPD_CHECKPOINT:-outputs/step_4_train/ablation/T_Qwen3.5-35B-A3B_S_Qwen3-4B/OpenThoughts3-1.2M/shared/sft_n974_32steps_seed42_v1/checkpoints/global_step_32}"
 REFERENCE_MODEL="${REFERENCE_MODEL:-assets/models/Qwen3.5-0.8B}" # CompassOPD的教师同家族参考
 ANCHOR_COEF="${ANCHOR_COEF:-0.5}"         # CompassOPD的冻结初始学生锚定系数

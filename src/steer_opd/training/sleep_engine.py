@@ -1,4 +1,4 @@
-"""Sleep-enabled EasySteer factory for the two-card training adapter only."""
+"""Sleep-enabled EasySteer factory for shared-GPU training."""
 import os
 from pathlib import Path
 import sys

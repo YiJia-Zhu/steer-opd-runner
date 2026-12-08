@@ -147,6 +147,12 @@ class ScorerClient:
             if len(values)!=len(output):raise ValueError('Scoring reply row count changed')
             name='student_anchor_logps' if role=='student_anchor' else role+'_logps'
             for row,value in zip(output,values):row[name]=value
+            if role=='teacher' and self.plan['training_loss']['loss_type']=='self_contrastive_opd':
+                if receipt.get('contrastive_sha256')!=file_sha256(folder/'contrastive_logps.pt'):
+                    raise ValueError('Self-contrastive masked-teacher logprobs identity changed')
+                c_values=torch.load(folder/'contrastive_logps.pt',map_location='cpu',weights_only=True)
+                if len(c_values)!=len(output):raise ValueError('Self-contrastive reply row count changed')
+                for row,value in zip(output,c_values):row['contrastive_logps']=value
             if role=='teacher' and self.plan['settings'].get('monitor_overlap'):
                 from steer_opd.training.overlap_monitor import load_top16
                 proof=read_json(folder/'top16.complete.json')

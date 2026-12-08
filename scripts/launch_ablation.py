@@ -66,7 +66,7 @@ def parser():
     p.add_argument('--teacher-gpu-id', type=int, help='Place the TP1 teacher on this physical GPU')
     p.add_argument('--gpu-memory',type=float,default=.75);p.add_argument('--wait-seconds',type=int,default=3600)
     p.add_argument('--reference-max-tokens',type=int,default=DEFAULT_MAX_GENERATION_LENGTH);p.add_argument('--source-max-tokens',type=int,default=DEFAULT_MAX_GENERATION_LENGTH)
-    p.add_argument('--sv-max-context-len',type=int,default=2048,help='Prompt+answer limit for SV-training activation extraction')
+    p.add_argument('--sv-max-context-len',type=int,default=4096,help='Prompt+answer limit for SV-training activation extraction')
     p.add_argument('--reference-temperature',type=float,default=1.);p.add_argument('--reference-top-p',type=float,default=1.)
     p.add_argument('--presence-penalty',type=float,default=DEFAULT_PRESENCE_PENALTY,
         help='Teacher reference generation penalty; student generation uses the student sampling policy')

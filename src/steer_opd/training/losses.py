@@ -123,7 +123,7 @@ def _span_means(plan, logps, role, output):
 
 
 def distillation_loss(plan: Mapping, student_logps, teacher_logps, *, settings=None,
-                      reference_logps=None, student_anchor_logps=None, response_mask=None):
+                      reference_logps=None, student_anchor_logps=None, contrastive_logps=None, response_mask=None):
     """Compute a detached sampled advantage and a native-student PG surrogate.
 
     Traditional: A_t = sg[mean_span(log T) - mean_span(log S)].
@@ -168,13 +168,20 @@ def distillation_loss(plan: Mapping, student_logps, teacher_logps, *, settings=N
     teacher_mean = _span_means(plan, teacher_logps, 'teacher', template.clone())
     displacement = template.clone()
     if settings.loss_type == 'traditional_opd':
-        if reference_logps is not None or student_anchor_logps is not None:
-            raise ValueError('Traditional OPD requires no Ref or frozen student anchor scores')
+        if reference_logps is not None or student_anchor_logps is not None or contrastive_logps is not None:
+            raise ValueError('Traditional OPD requires no Ref, anchor, or contrastive scores')
         student_mean = _span_means(plan, student, 'student', template.clone())
         teacher_signal = teacher_mean - student_mean
         advantage = teacher_signal
+    elif settings.loss_type == 'self_contrastive_opd':
+        if contrastive_logps is None or reference_logps is not None or student_anchor_logps is not None:
+            raise ValueError('Self-contrastive OPD requires masked-teacher contrastive_logps and no external Ref or anchor')
+        contrastive_logps = _native_logps(contrastive_logps, len(plan['native_response_ids']['teacher']), 'contrastive')
+        contrastive_mean = _span_means(plan, contrastive_logps, 'teacher', template.clone())
+        teacher_signal = teacher_mean - contrastive_mean
+        advantage = teacher_signal
     else:
-        if reference_logps is None or student_anchor_logps is None:
+        if reference_logps is None or student_anchor_logps is None or contrastive_logps is not None:
             raise ValueError('CompassOPD requires Ref and frozen initial-student logprobs')
         reference_logps = _native_logps(reference_logps, len(plan['native_response_ids']['reference']), 'reference')
         anchor = _native_logps(student_anchor_logps, n, 'student_anchor').detach().to(device=device, dtype=dtype)

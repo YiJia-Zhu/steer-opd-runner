@@ -8,7 +8,7 @@ INJECTION_MODE="${INJECTION_MODE:-all}"   # all：教师的全部回答预测位
 OPERATOR="${OPERATOR:-slerp}"             # slerp：保持 hidden 范数的球面插值；additive：h + alpha × 原始全局均值差分，无额外范数缩放。
 ALPHA="${ALPHA:-0.1}"                    # slerp 可选 [0,1]；additive 可选非负有限数。0 为零干预对照；全程固定强度，不退火。
 TEACHER_LAYER="${TEACHER_LAYER:-29}"      # 教师 0-based block：0..39，例如 19 / 29 / 39；提取与注入同层，39 在 final norm 之前。
-SV_MAX_CONTEXT_LEN="${SV_MAX_CONTEXT_LEN:-2048}" # 提取时 prompt+回答的总 token 上限，整数 >=2；只平均其中保留的回答 token。
+SV_MAX_CONTEXT_LEN="${SV_MAX_CONTEXT_LEN:-4096}" # 提取时 prompt+回答的总 token 上限，整数 >=2；只平均其中保留的回答 token。
 # 方向固定为教师空间 S−T：H_T(学生回答) − H_T(教师回答)；教师冻结，训练只更新学生。
 
 # ==================== 训练与评测超参数 ====================
@@ -30,7 +30,7 @@ OVERLAP_METRICS="${OVERLAP_METRICS:-1}"   # 1：每个训练 step 记录 overlap
 HF_PARITY="${HF_PARITY:-0}"               # 0：EasySteer 师生 GPU 验收；1：额外做 HF 数值对照。
 CANDIDATE_TENSOR_FORMAT="${CANDIDATE_TENSOR_FORMAT:-parquet_zstd}" # overlap 产物格式：parquet_zstd / npz_compressed / npz / pt / pt_gzip。
 # 当前正式训练配方：最多64 steps，32题/step，每题4条（seed42/43/44/45），AdamW lr=1e-6。
-# 学生回答上限16384，temperature=.7，top_p=.8，top_k=20，presence_penalty=0，连续重复8次停止。
+# 学生训练 rollout 最多生成16384个新 token，temperature=.7，top_p=.8，top_k=20，presence_penalty=0，连续重复8次停止。
 # 自动在 step0、每16步及最后一步评测裸学生：MATH-500 500题 + AIME2025 30题，每题1条。
 
 # ==================== 数据、身份与保存位置 ====================
@@ -38,7 +38,7 @@ INPUT_DATA_DIR="${INPUT_DATA_DIR:-}"     # 留空：使用本地 n1024_all_train
 BASE_QUESTION_SOURCE="${BASE_QUESTION_SOURCE:-}" # 留空：优先本地原1000题 questions_source.json，缺失时只读 output_remote 原1000题。
 # 全部1024题同时用于SV、overlap和OPD；MATH-500/AIME2025用于独立评测，新增24题也排除这两个评测集。
 PARAM_NAME="${PARAM_NAME:-}"             # 留空：按准备超参数自动命名；改参数须用新身份。同参数重跑 --run 自动复用/恢复。
-TRAIN_RUN_NAME="${TRAIN_RUN_NAME:-}"     # 留空：opd_<PARAM_NAME>；更换训练监控/保存位置等设置时使用新名字。
+TRAIN_RUN_NAME="${TRAIN_RUN_NAME:-}"     # 留空时使用 opd_<PARAM_NAME>_len16384。更换训练配置时使用新名字。
 TRAIN_OUTPUT_ROOT="${TRAIN_OUTPUT_ROOT:-outputs}" # 训练输出根：默认项目 outputs，即 /home/zhenning/data/working_tmp/steer_opd/outputs；可用同名环境变量覆盖。
 # minimal_v1 清理过程数据；默认保留step16/32/48/64全部模型，优化器/scheduler/RNG/dataloader只保留最新完整一份。
 # overlap状态实时覆盖overlap/latest.json；loss/overlap/准确率等标量曲线继续保留。

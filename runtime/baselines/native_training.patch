@@ -7,8 +7,7 @@
 +from steer_opd.compass_alignment import aligned_metrics, align_response
  from steer_opd.prefix_matching import METRIC_VERSION,RULE_VERSION,P_DEFINITION
  from steer_opd.resumable_core import ROOT,atomic_json
-@@ -60,6 +60,13 @@
- 
+@@ -62,4 +62,11 @@
  def row_statistics(row,alignment,student,teacher,codecs):
      alignment, teacher = _text_overlap_inputs(alignment, teacher)
 +    if 'reference' in alignment['native_response_ids']:
@@ -20,8 +19,7 @@
 +        alignment = pair
      validate_native_score(student,len(row['token_ids']),codecs['student'].support_size)
      result=aligned_metrics(alignment,student,teacher,codecs['student'],codecs['teacher'])
-     valid=torch.isfinite(result['overlap']) & torch.isfinite(result['P_overlap'])
-@@ -137,5 +144,5 @@
+@@ -138,5 +145,5 @@
                  else folder/'summary.json')
          atomic_json(target,{'step':step,'student_policy_step':step-1,
 -            'measurement':'same_rollout_pre_update','teacher':'actual_S-T_global_steered_teacher',
@@ -30,7 +28,7 @@
              'P_overlap_definition':P_DEFINITION,'normalization':'original_probabilities_no_top16_renormalization',
 --- a/src/steer_opd/training/scorer_service.py
 +++ b/src/steer_opd/training/scorer_service.py
-@@ -33,6 +33,5 @@
+@@ -45,6 +45,5 @@
      from transformers import AutoTokenizer
      from steer_opd.compass_alignment import ByteLevelCodec
 -    from steer_opd.easysteer_static import fixed_prefix_scores,build_spec
@@ -38,7 +36,7 @@
 +    from steer_opd.easysteer_static import fixed_prefix_scores
      from steer_opd.training.scoring import validate_assets
      from steer_opd.training.sleep_engine import create_sleep_engine,FrozenEngineResidency
-@@ -50,11 +49,4 @@
+@@ -65,11 +64,4 @@
              enforce_eager=teacher_tp1, disable_autotune=teacher_tp1, startup_seconds=startup_seconds)
      residency=FrozenEngineResidency(engine,idle_state=frozen_idle_state(plan,role))
 -    vectors=None
@@ -50,7 +48,7 @@
 -        vectors,_=candidate_vectors(bank,{'id':'global'},condition)
      with phase(logs,f'{role}_initial_sleep',idle_state=residency.idle_state):residency.sleep()
      atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':residency.state,'pid':os.getpid(),'plan_binding':plan['binding']})
-@@ -85,8 +77,6 @@
+@@ -100,8 +92,6 @@
                      raise ValueError('Native scoring context exceeded; never truncate a student trajectory silently')
                  usable=[i for i,r in enumerate(rows) if r['token_ids']];active=[rows[i] for i in usable]
 -                specs=[build_spec(r,[True]*len(r['token_ids']),vectors,operator=s['operator'],alpha=s['alpha'])
@@ -60,6 +58,23 @@
 +                    scores=fixed_prefix_scores(engine,active,[False]*len(active),include_sampled=True) if active else []
                  values=[torch.empty(0) for _ in rows]
                  for i,score in zip(usable,scores):values[i]=score['sampled_logps'].float().cpu()
+@@ -116,9 +106,15 @@
+                         'sha256':file_sha256(target/'top16.pt.gz'),'assets':assets,
+                         'source_ids':request['source_ids']})
++                extra_receipt={}
++                if role=='teacher' and plan['training_loss']['loss_type']=='self_contrastive_opd':
++                    from steer_opd.training.self_contrastive import score_masked_teacher
++                    c_values=score_masked_teacher(engine,codec,rows,usable,active,logs,pending)
++                    atomic_torch(target/'contrastive_logps.pt',c_values)
++                    extra_receipt['contrastive_sha256']=file_sha256(target/'contrastive_logps.pt')
+                 atomic_torch(target/'observed_logps.pt',values)
+                 atomic_json(done,{'request_id':pending,'request_schema':REQUEST_SCHEMA,
+                     'plan_binding':plan['binding'],'role':role,
+                     'sha256':file_sha256(target/'observed_logps.pt'),
+-                    'source_ids':request['source_ids'],'assets':assets})
++                    'source_ids':request['source_ids'],'assets':assets,**extra_receipt})
+             pending=None
+         time.sleep(.05)
 --- a/src/steer_opd/training/scoring.py
 +++ b/src/steer_opd/training/scoring.py
 @@ -6,5 +6,4 @@
@@ -68,7 +83,7 @@
 -from steer_opd.direction_bank import file_sha256
  from steer_opd.math_data import prompt_ids
  from steer_opd.resumable_core import ROOT, read_json
-@@ -23,20 +22,14 @@
+@@ -24,20 +23,14 @@
  def validate_assets(plan):
      s = plan['settings']
 -    path = ROOT/s['sv_bank']
@@ -76,9 +91,6 @@
 +    if plan.get('teacher_steering') is not False or s['operator'] != 'slerp' or s['alpha'] != 0 or s['sv_bank'] is not None:
 +        raise ValueError('Native baselines require an unsteered teacher and no SV bank')
      model_ids = {role: checkpoint_content_id(ROOT/plan[role]) for role in ('student', 'teacher')}
-+    if plan.get('baseline_method') == 'sft_opd':
-+        if model_ids['student'] != plan['student_initialization']['export_content_id']:
-+            raise ValueError('SFT initialization export identity changed')
 -    if (bank['identity']['checkpoint_content_id'] != model_ids['teacher']
 -            or bank['identity']['step'] != 0 or bank['method']['direction'] != 'S-T'
 -            or bank['method']['granularity'] != 'global' or list(bank['method']['layers']) != [s['teacher_layer']]):
@@ -89,13 +101,16 @@
 -                or identity.get('question_source_sha256')!=plan['question_source_sha256']
 -                or identity.get('training_ids_sha256')!=plan['training_ids_sha256']):
 -            raise ValueError('Teacher SV bank must come from the same complete training question pool')
++    if plan.get('baseline_method') == 'sft_opd':
++        if model_ids['student'] != plan['student_initialization']['export_content_id']:
++            raise ValueError('SFT initialization export identity changed')
      if plan['training_loss']['loss_type'] == 'compass_opd':
          reference = ROOT/plan['training_loss']['reference_model']
          model_ids['reference'] = checkpoint_content_id(reference)
 +        model_ids['student_anchor'] = model_ids['student']
          def family(path):
              cfg=read_json(path/'config.json');cfg=cfg.get('text_config',cfg)
-@@ -45,5 +38,5 @@
+@@ -46,5 +39,5 @@
              raise ValueError('Ref must belong to the teacher release family')
      from steer_opd.stage_contracts import codec_key
 -    return {'model_content_ids': model_ids, 'sv_bank_sha256': file_sha256(path),
@@ -110,11 +125,11 @@
 +import fcntl
  import hashlib
  import json
-@@ -198,6 +199,35 @@
+@@ -237,6 +238,37 @@
              or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
              or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
 -            or plan['training_loss']['loss_type']!='traditional_opd'):
-+            or plan['training_loss']['loss_type'] not in ('traditional_opd', 'compass_opd')
++            or plan['training_loss']['loss_type'] not in ('traditional_opd', 'compass_opd', 'self_contrastive_opd')
 +            or plan.get('teacher_steering') is not False or s['alpha'] != 0 or s['sv_bank'] is not None):
          raise ValueError('Fresh formal start requires the authorized 1024-question pool, at most 64 steps and batch32 x4 OPD recipe')
 +
@@ -132,6 +147,8 @@
 +        return False
 +    if not frozen.is_file():
 +        raise ValueError('Final baseline checkpoint has no frozen plan')
++    if plan.get('p0_training', {}).get('defer_evaluation'):
++        return recover_checkpoint(checkpoints, plan) == checkpoints / f'global_step_{step}'
 +    evaluation = root / f'evaluation/metrics/step_{step}.json'
 +    if not evaluation.is_file():
 +        return False
@@ -147,7 +164,7 @@
 +    return recover_checkpoint(checkpoints, plan) == checkpoints / f'global_step_{step}'
  
  
-@@ -238,5 +268,6 @@
+@@ -317,5 +349,6 @@
      parser.add_argument('--train-output-root',help='Training output root; default project outputs/, other stages stay in outputs/')
      parser.add_argument('--operator',choices=['slerp','additive'],default='slerp')
 -    parser.add_argument('--alpha',type=float,default=.1);parser.add_argument('--sv-bank')
@@ -155,7 +172,9 @@
 +    parser.add_argument('--sft-checkpoint', help='Initialize standard OPD with weights from a saved SFT model')
      from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH,DEFAULT_STUDENT_PRESENCE_PENALTY
      parser.add_argument('--presence-penalty',type=float,default=DEFAULT_STUDENT_PRESENCE_PENALTY,help='Student generation penalty for training rollouts and validation; OPD and Top16 use raw model probabilities')
-@@ -305,4 +336,13 @@
+@@ -425,16 +458,38 @@
+         print(json.dumps({'plan':plan,'verl_overrides':verl_overrides(plan)},ensure_ascii=False,indent=2))
+         return
 +    student_ready = True
 +    if args.sft_checkpoint:
 +        from steer_opd.sft_opd_baseline import bind_sft_student
@@ -170,7 +189,6 @@
 +        if not student_ready:
 +            raise ValueError('Prepare the SFT initialization export before checking an OPD resume')
          from steer_opd.training.resume_handover import bind_resume_source
-@@ -309,10 +349,23 @@
          bind_resume_source(plan,ROOT/args.resume_from)
      plan['binding']=digest({k:v for k,v in plan.items() if k!='binding'})
 +    if not args.acceptance_run and not args.acceptance_receipt:
@@ -199,7 +217,7 @@
      if args.acceptance_run or args.run:
 --- a/src/steer_opd/training/verl_plan.py
 +++ b/src/steer_opd/training/verl_plan.py
-@@ -43,7 +43,7 @@
+@@ -62,7 +62,7 @@
      score_max_model_len: int = 24576
      teacher_layer: int = 29
 -    alpha: float = 0.1
@@ -209,20 +227,20 @@
 +    sv_bank: str | None = None
      teacher_memory: float = 0.75
      reference_memory: float = 0.06
-@@ -112,6 +112,8 @@
+@@ -209,6 +209,8 @@
              'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
              'training_ids_sha256':digest(ids),'question_source_sha256':hashes[str(questions.relative_to(ROOT))],
 -            'automatic_evaluation': settings.monitor_evaluation, 'steering_role': 'teacher', 'direction': 'S-T',
 -            'granularity': 'global', 'gate': 'all', 'strength_policy': 'fixed',
 +            'automatic_evaluation': settings.monitor_evaluation,
-+            'baseline_method': {'traditional_opd': 'vanilla', 'compass_opd': 'compassopd'}[loss.loss_type],
++            'baseline_method': {'traditional_opd': 'vanilla', 'compass_opd': 'compassopd', 'self_contrastive_opd': 'cce_opd'}[loss.loss_type],
 +            'teacher_steering': False, 'steering_role': None, 'direction': None,
 +            'granularity': None, 'gate': None, 'strength_policy': 'disabled',
              'student_rollout_steering': False, 'student_training_steering': False,
              'request_seed_policy': SEED_POLICY,
 --- a/src/steer_opd/training/verl_trainer.py
 +++ b/src/steer_opd/training/verl_trainer.py
-@@ -81,5 +81,6 @@
+@@ -120,5 +120,6 @@
                  atomic_json(ROOT/self.steer_plan['output']/'metadata/formal_runtime_acceptance.json',{
                      'status':'passed','plan_binding':self.steer_plan['binding'],'actual_step':self.global_steps,
 -                    'trajectories':trajectories,'loss_type':'traditional_opd','resource_mode':self.steer_plan['resource_mode'],

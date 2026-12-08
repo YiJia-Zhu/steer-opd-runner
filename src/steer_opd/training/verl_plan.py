@@ -23,6 +23,9 @@ VERL_ARCHIVE_SHA256 = '8fdbb0f301a769b432db0c8fa847ebaa41f0471a91a748b4b2fcd1685
 VERL_SOURCE = '.runtime/verl_training/verl-' + VERL_REVISION
 PAIR = 'T_Qwen3.5-35B-A3B_S_Qwen3-4B/OpenThoughts3-1.2M/shared/'
 DEFAULT_DATA = 'outputs/step_0_data/ablation/' + PAIR + 'n1024_all_train_seed42_v1'
+PACKAGED_DATA = 'data/opd/n1024_all_train_seed42_v1'
+SINGLE_GPU_PROFILE = 'single-gpu-shared'
+SINGLE_GPU_MODE = 'shared_single_gpu'
 A100_3090_GPU_PROFILE = 'a100-3090'
 A100_2X3090_GPU_PROFILE = 'a100-2x3090'
 A100_4X3090_GPU_PROFILE = 'a100-4x3090'
@@ -75,7 +78,7 @@ class VerlSettings:
     monitor_overlap: bool = False
     monitor_evaluation: bool = False
     evaluation_freq: int = 16
-    evaluation_max_response_length: int | None = None
+    evaluation_max_response_length: int | None = DEFAULT_MAX_GENERATION_LENGTH
     gpu_profile: str | None = None
     teacher_gpu: int | None = None
     student_vllm_runner: str | None = None
@@ -89,7 +92,7 @@ class VerlSettings:
         from steer_opd.operators import validate_operator
         from steer_opd.stage_io import safe_name
         pool=gpu_ids(self.gpu_pool)
-        if self.gpu_profile not in (None, *MIXED_GPU_PROFILES):
+        if self.gpu_profile not in (None, SINGLE_GPU_PROFILE, *MIXED_GPU_PROFILES):
             raise ValueError(f'Unknown GPU profile: {self.gpu_profile}')
         if self.gpu_profile in DEDICATED_GPU_PROFILES:
             student_count, _ = DEDICATED_GPU_PROFILES[self.gpu_profile]
@@ -99,6 +102,9 @@ class VerlSettings:
         elif self.gpu_profile == SHARED_A100_3X3090_GPU_PROFILE:
             if len(pool) != 4 or self.teacher_gpu is not None:
                 raise ValueError('Use four shared physical GPUs with an A100 first')
+        elif self.gpu_profile == SINGLE_GPU_PROFILE:
+            if len(pool) != 1 or self.teacher_gpu is not None:
+                raise ValueError('Use one physical GPU shared by the teacher and student')
         elif len(pool) != 2 or self.teacher_gpu is not None:
             raise ValueError('Use exactly two shared physical GPUs')
         if self.keep_teacher_resident and self.teacher_gpu is None:
@@ -145,6 +151,9 @@ def build_verl_plan(experiment, settings=None, loss=None):
         raise ValueError('This A100 profile requires a single frozen teacher scorer')
     base = training_output_dir(experiment,settings.run_name,PAIR)
     source = Path(experiment.get('training_input_data_dir',experiment['input_data_dir']))
+    single_gpu = settings.gpu_profile == SINGLE_GPU_PROFILE
+    if single_gpu and source == Path(DEFAULT_DATA):
+        source = Path(PACKAGED_DATA)
     questions = ROOT / source / 'questions_source.json'
     original = read_json(questions)
     ids=[q['id'] for q in original]
@@ -183,12 +192,14 @@ def build_verl_plan(experiment, settings=None, loss=None):
         deployment.pop('gpu_profile')
     else:
         # Leave room for the sleeping student replica and its CUDA context on the A100.
-        deployment['teacher_memory'] = 0.92 if shared_four or settings.split_a100_rollout else 0.96
+        deployment['teacher_memory'] = 0.90 if single_gpu and loss.loss_type == 'compass_opd' else (0.92 if shared_four or settings.split_a100_rollout else 0.96)
     if dedicated:
         schema = 'steer_verl_training_dedicated_teacher_v1'
         _, resource_mode = DEDICATED_GPU_PROFILES[settings.gpu_profile]
     elif shared_four:
         schema, resource_mode = 'steer_verl_training_shared_four_gpu_v1', SHARED_FOUR_GPU_MODE
+    elif single_gpu:
+        schema, resource_mode = 'steer_verl_training_shared_single_gpu_v1', SINGLE_GPU_MODE
     else:
         schema, resource_mode = 'steer_verl_training_shared_two_gpu_v8', SHARED_GPU_MODE
     plan = {'schema': schema, 'verl_revision': VERL_REVISION,
@@ -217,6 +228,8 @@ def build_verl_plan(experiment, settings=None, loss=None):
                           'sampling_matches_raw_model': False},
             'execution_hold': experiment.get('execution_hold'), 'training_started': False,
             'gpu_training_acceptance': 'pending'}
+    if single_gpu:
+        plan['gpu_residency'] = 'sleep_teacher_and_offload_student_between_steps'
     if settings.split_a100_rollout:
         plan['student_rollout'] = {
             'routing': 'equal_question_split',
@@ -251,6 +264,11 @@ def build_verl_plan(experiment, settings=None, loss=None):
             'FSDP2 CPU offload for student parameters, gradients and optimizer states; '
             'synchronize each accumulated microbatch and retain the scorer sleep/wake protocol.'
         )
+    elif single_gpu:
+        plan['rethinking_defaults']['adaptations'].update(
+            gpu_count='One shared GPU; teacher and student rollout use TP1 and student training uses one FSDP2 rank.',
+            offload='Use FSDP2 without CPUOffloadPolicy during the update. Keep blocking sleep and explicit CPU offload at phase handovers.',
+        )
     if checkpoint_each_step(plan):
         plan['rethinking_defaults']['adaptations']['checkpoint_retention'] = (
             'Save model, optimizer, scheduler, RNG, and dataloader state every step. '
@@ -262,6 +280,24 @@ def build_verl_plan(experiment, settings=None, loss=None):
             'Student FSDP2 on four RTX 3090s. Student rollout uses one vLLM DP4 server on those cards '
             'and one TP1 server on the A100. Frozen teacher TP1 uses the A100 during scoring.'
         )
+    if experiment.get('p0_training'):
+        from steer_opd.training.p0_protocol import evaluation_rows, gold_answers
+
+        protocol = experiment['p0_training']
+        if (set(protocol) - {'gold', 'alignment', 'defer_evaluation'} or 'gold' not in protocol
+                or protocol.get('alignment') not in ('spans', 'strict_1to1')
+                or type(protocol.get('defer_evaluation', False)) is not bool
+                or not settings.monitor_evaluation or not 16 <= settings.total_steps <= 32):
+            raise ValueError('P0 training requires the common loss mask, gold answers, 16–32 steps and evaluation')
+        gold_answers(questions, ROOT / protocol['gold'])
+        gold_sha = hashlib.sha256((ROOT / protocol['gold']).read_bytes()).hexdigest()
+        plan['p0_training'] = {**protocol, 'mask_repeated_without_eos': True, 'gold_sha256': gold_sha}
+        if protocol.get('defer_evaluation'):
+            plan['automatic_evaluation'] = False
+            plan.pop('evaluation_response_format', None)
+        plan['input_sha256'][protocol['gold']] = gold_sha
+        validation, metadata = benchmark_rows(original)
+        _, plan['evaluation'] = evaluation_rows(validation, metadata)
     plan['implementation_sha256'] = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                                      for p in sorted(sources)}
     plan=json.loads(json.dumps(plan))
@@ -356,13 +392,18 @@ def verl_overrides(plan):
             'actor_rollout_ref.actor.checkpoint.save_contents': ['model', 'optimizer', 'extra'],
             'actor_rollout_ref.actor.checkpoint.load_contents': ['model', 'optimizer', 'extra'],
         })
-    if s.get('gpu_profile') in MIXED_GPU_PROFILES:
+    if s.get('gpu_profile') in (*MIXED_GPU_PROFILES, SINGLE_GPU_PROFILE):
         overrides.update({
             'actor_rollout_ref.actor.strategy': 'fsdp2',
             'actor_rollout_ref.actor.fsdp_config.strategy': 'fsdp2',
-            'actor_rollout_ref.actor.fsdp_config.offload_policy': True,
+            'actor_rollout_ref.actor.fsdp_config.offload_policy': s.get('gpu_profile') != SINGLE_GPU_PROFILE,
             'actor_rollout_ref.actor.fsdp_config.use_no_sync_for_gradient_accumulation': False,
             'actor_rollout_ref.actor.ppo_max_token_len_per_gpu': 1024 + s['max_response_length'],
+        })
+    if s.get('gpu_profile') == SINGLE_GPU_PROFILE:
+        overrides.update({
+            'actor_rollout_ref.rollout.data_parallel_size': 1,
+            'actor_rollout_ref.rollout.enforce_eager': True,
         })
     if s.get('student_vllm_runner') is not None:
         overrides['ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V2_MODEL_RUNNER'] = (
@@ -382,7 +423,7 @@ def verl_overrides(plan):
         overrides['actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling'] = False
     if s.get('actor_activation_offload') is False:
         overrides['actor_rollout_ref.model.enable_activation_offload'] = False
-    if s['monitor_evaluation']:
+    if s['monitor_evaluation'] and plan.get('automatic_evaluation', True):
         if response_width > training_length:
             # The per-request cap controls generation. The shared worker must also fit the longer output.
             overrides['actor_rollout_ref.rollout.response_length'] = response_width

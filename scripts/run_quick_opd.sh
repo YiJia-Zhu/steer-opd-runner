@@ -17,7 +17,7 @@ esac
 if (( $# )); then shift; fi
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-if (( $# == 0 )) && [[ "$method" != static ]]; then
+if (( $# == 0 )); then
     exec bash scripts/run_opd.sh "configs/opd/${method}_quick.json" "$mode"
 fi
 source scripts/runtime_env.sh
@@ -25,4 +25,4 @@ quick_src=$("$STEER_OPD_PYTHON" scripts/prepare_training_runtime.py --quick "${r
 export PYTHONPATH="$quick_src:$PYTHONPATH"
 if [[ "$mode" != --run ]]; then export CUDA_VISIBLE_DEVICES=''; fi
 exec "$STEER_OPD_PYTHON" -m steer_opd.training.verl_entry "$mode" \
-    --run-name "quick_$method" --overlap-metrics "$@"
+    --run-name "quick_${method}_math100_16k" --overlap-metrics "$@"

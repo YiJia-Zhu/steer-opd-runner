@@ -16,16 +16,18 @@ from steer_opd.training.telemetry import phase
 from steer_opd.training.scoring_request import SCHEMA as REQUEST_SCHEMA,read_native_request
 from steer_opd.training.retention import batch_root
 from steer_opd.training.paths import training_path
-from steer_opd.training.verl_plan import DEDICATED_GPU_MODES,MIXED_GPU_PROFILES,SHARED_FOUR_GPU_MODE,SHARED_GPU_MODE
+from steer_opd.training.verl_plan import (DEDICATED_GPU_MODES, MIXED_GPU_PROFILES, SHARED_FOUR_GPU_MODE,
+    SHARED_GPU_MODE, SINGLE_GPU_MODE, SINGLE_GPU_PROFILE)
 from steer_opd.training.sleep_engine import frozen_idle_state
 
 
 def scorer_tp(settings, role):
-    return 2 if role == 'teacher' and settings.get('gpu_profile') not in MIXED_GPU_PROFILES else 1
+    return 2 if role == 'teacher' and settings.get('gpu_profile') not in (*MIXED_GPU_PROFILES, SINGLE_GPU_PROFILE) else 1
 
 
 def scorer_startup_seconds(plan, role):
-    return 1800 if role == 'teacher' and plan['resource_mode'] in (*DEDICATED_GPU_MODES,SHARED_FOUR_GPU_MODE) else 600
+    tp1_modes = (*DEDICATED_GPU_MODES, SHARED_FOUR_GPU_MODE, SINGLE_GPU_MODE)
+    return 1800 if role == 'teacher' and plan['resource_mode'] in tp1_modes else 600
 
 
 def process_ticks(pid):
@@ -132,7 +134,7 @@ def main():
     if folder!=(ROOT/plan['output']/'scorer').resolve():raise ValueError('Scorer directory differs from training plan')
     if not os.environ.get('STEER_OPD_GPU_ADMISSION'):raise RuntimeError('Whole-job GPU admission is required')
     mode=plan['resource_mode']
-    if not plan.get('explicit_training_run') or mode not in (SHARED_GPU_MODE,SHARED_FOUR_GPU_MODE,*DEDICATED_GPU_MODES):
+    if not plan.get('explicit_training_run') or mode not in (SHARED_GPU_MODE, SHARED_FOUR_GPU_MODE, SINGLE_GPU_MODE, *DEDICATED_GPU_MODES):
         raise RuntimeError('Expected an explicitly accepted training plan with GPU admission')
     visible=os.environ['CUDA_VISIBLE_DEVICES'].split(',')
     if mode in DEDICATED_GPU_MODES:
