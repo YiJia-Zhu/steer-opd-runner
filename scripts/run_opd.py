@@ -42,6 +42,16 @@ def validate_config(config):
         raise ValueError('Sampling must match the OPD rollout protocol (temperature 0.7, top_p 0.8, top_k 20)')
     if training['loss'] not in ('traditional_opd', 'compass_opd', 'self_contrastive_opd') or (training['rollouts_per_question'], training['seed']) != (4, 42):
         raise ValueError('This OPD protocol uses traditional_opd, compass_opd, or self_contrastive_opd, four rollouts per question, and base seed 42')
+    if 'lr_scheduler' in training:
+        if training['lr_scheduler'] not in ('constant', 'cosine') or method == 'static':
+            raise ValueError('training.lr_scheduler must be constant or cosine (for dynamic or vanilla OPD)')
+    if 'min_lr_ratio' in training and training['min_lr_ratio'] is not None:
+        mlr = training['min_lr_ratio']
+        if training.get('lr_scheduler') != 'cosine' or type(mlr) not in (int, float) or not 0.0 <= float(mlr) <= 1.0:
+            raise ValueError('training.min_lr_ratio requires training.lr_scheduler == "cosine" and a value in [0, 1]')
+    if 'mask_repetitive_suffix' in training:
+        if type(training['mask_repetitive_suffix']) is not bool or method == 'static':
+            raise ValueError('training.mask_repetitive_suffix is a boolean option for dynamic and vanilla OPD')
     expected_benchmarks = {'MATH-500': 100} if schedule == 'quick' else {'MATH-500': 500, 'AIME2025': 30}
     if (evaluation['benchmarks'] != expected_benchmarks or evaluation['samples_per_question'] != 1
             or evaluation['before_training'] is not (schedule == 'formal')):
@@ -65,9 +75,12 @@ def validate_config(config):
         raise ValueError('Vanilla uses an unsteered teacher (alpha=0)')
     if method == 'dynamic':
         required = {'operator', 'alpha', 'teacher_layer', 'sv_max_context_len'}
-        optional = {'probe_set', 'probe_teacher_pools', 'ema_beta', 'prefix_tokens', 'teacher_layers',
+        optional = {'probe_set', 'probe_teacher_pools', 'ema_beta', 'prefix_tokens', 'teacher_layers', 'layer_alphas',
                     'apply_prefix_tokens', 'apply_low_entropy_quantile', 'protect_math_tokens', 'orth_axes',
-                    'zeroleak_gamma', 'per_question', 'student_sv_path', 'student_layer', 'student_alpha'}
+                    'zeroleak_gamma', 'tangent_gamma', 'tangent_err_floor', 'per_question',
+                    'student_sv_path', 'student_layer', 'student_alpha',
+                    'frozen_bank', 'variant', 'disc_alpha', 'eqdepth_disc_bank', 'disc_min_position',
+                    'style_anchor_coef'}
         if not required <= steering.keys() <= required | optional:
             raise ValueError('Dynamic steering requires the operator, alpha, layer and capture context')
         if ('probe_set' in steering) != ('probe_teacher_pools' in steering):
@@ -88,6 +101,14 @@ def validate_config(config):
             tl = steering['teacher_layers']
             if not isinstance(tl, list) or not tl or any(type(x) is not int or not 0 <= x < 40 for x in tl) or len(set(tl)) != len(tl):
                 raise ValueError('steering.teacher_layers must be a nonempty list of unique layer indices in [0, 40)')
+        if 'layer_alphas' in steering and steering['layer_alphas'] is not None:
+            la = steering['layer_alphas']
+            tl = steering.get('teacher_layers')
+            if (not isinstance(la, list) or not isinstance(tl, list) or len(la) != len(tl)
+                    or any(type(x) not in (int, float) or not 0.0 < float(x) <= 1.0 for x in la)):
+                raise ValueError('steering.layer_alphas must be a list of floats in (0, 1] matching steering.teacher_layers')
+            if steering['operator'] not in ('slerp', 'deficit_slerp'):
+                raise ValueError('steering.layer_alphas requires slerp or deficit_slerp operator')
         if 'apply_prefix_tokens' in steering and steering['apply_prefix_tokens'] is not None:
             apt = steering['apply_prefix_tokens']
             if type(apt) is not int or apt < 1:
@@ -112,6 +133,18 @@ def validate_config(config):
                 raise ValueError('steering.zeroleak_gamma must be a positive number')
             if steering.get('apply_low_entropy_quantile') is None:
                 raise ValueError('steering.zeroleak_gamma requires steering.apply_low_entropy_quantile')
+        if 'tangent_gamma' in steering and steering['tangent_gamma'] is not None:
+            tgg = steering['tangent_gamma']
+            if type(tgg) not in (int, float) or not float(tgg) > 0.0:
+                raise ValueError('steering.tangent_gamma must be a positive number')
+            if steering.get('apply_low_entropy_quantile') is None:
+                raise ValueError('steering.tangent_gamma requires steering.apply_low_entropy_quantile')
+            if steering.get('zeroleak_gamma') is not None:
+                raise ValueError('Choose either steering.tangent_gamma or steering.zeroleak_gamma, not both')
+        if 'tangent_err_floor' in steering and steering['tangent_err_floor'] is not None:
+            tef = steering['tangent_err_floor']
+            if type(tef) not in (int, float) or not float(tef) > 0.0:
+                raise ValueError('steering.tangent_err_floor must be a positive number')
         if 'per_question' in steering:
             if type(steering['per_question']) is not bool:
                 raise ValueError('steering.per_question must be a JSON boolean')
@@ -127,6 +160,35 @@ def validate_config(config):
             sa = steering['student_alpha']
             if type(sa) not in (int, float) or not 0.0 < float(sa) <= 1.0:
                 raise ValueError('steering.student_alpha must lie in (0, 1]')
+        if 'frozen_bank' in steering and steering['frozen_bank'] is not None:
+            if not isinstance(steering['frozen_bank'], str) or not steering['frozen_bank'].strip():
+                raise ValueError('steering.frozen_bank must be a nonempty path')
+            if 'probe_set' in steering or steering.get('per_question') or steering.get('eqdepth_disc_bank') is not None:
+                raise ValueError('steering.frozen_bank cannot be combined with probe_set, per_question, or eqdepth_disc_bank')
+        elif steering.get('variant', 'open') != 'open' or (steering.get('disc_alpha') is not None and steering.get('eqdepth_disc_bank') is None):
+            raise ValueError('Non-default steering.variant requires frozen_bank, and disc_alpha requires bicomp_* or eqdepth_disc_bank')
+        if 'variant' in steering:
+            if steering['variant'] not in ('open', 'close', 'spta', 'disc', 'bicomp_bnd', 'bicomp_all', 'bicomp_def', 'bicomp_spta_late'):
+                raise ValueError('Unknown steering.variant')
+        if steering.get('eqdepth_disc_bank') is not None:
+            eqb = steering['eqdepth_disc_bank']
+            if not isinstance(eqb, str) or not eqb.strip() or 'probe_set' not in steering or steering['operator'] != 'slerp':
+                raise ValueError('steering.eqdepth_disc_bank requires probe_set, slerp operator, and a nonempty bank path')
+            da = steering.get('disc_alpha')
+            if type(da) not in (int, float) or not 0.0 < float(da) <= 1.0:
+                raise ValueError('steering.eqdepth_disc_bank requires steering.disc_alpha in (0, 1]')
+            if 'disc_min_position' in steering and (type(steering['disc_min_position']) is not int or steering['disc_min_position'] < 0):
+                raise ValueError('steering.disc_min_position must be a nonnegative integer')
+        elif steering.get('variant', 'open').startswith('bicomp'):
+            da = steering.get('disc_alpha')
+            if type(da) not in (int, float) or not 0.0 < float(da) <= 1.0:
+                raise ValueError('Bi-component steering.variant requires steering.disc_alpha in (0, 1]')
+        elif steering.get('disc_alpha') is not None:
+            raise ValueError('steering.disc_alpha is only valid with bicomp_* steering.variant or eqdepth_disc_bank')
+        if 'style_anchor_coef' in steering and steering['style_anchor_coef'] is not None:
+            sac = steering['style_anchor_coef']
+            if type(sac) not in (int, float) or not float(sac) > 0.0:
+                raise ValueError('steering.style_anchor_coef must be a positive number')
         if 'teacher_reference_rollouts' in config:
             path = config['teacher_reference_rollouts']
             if not isinstance(path, str) or not path.strip():
@@ -184,6 +246,10 @@ def training_arguments(config, mode, *, experiment, bank=None):
     }
     if gpu.get('rollout_exclude_ids'):
         flags['student-rollout-exclude-gpus'] = ','.join(map(str, gpu['rollout_exclude_ids']))
+    if training.get('lr_scheduler') is not None and method in ('dynamic', 'vanilla'):
+        flags['lr-scheduler'] = training['lr_scheduler']
+    if training.get('min_lr_ratio') is not None and method in ('dynamic', 'vanilla'):
+        flags['min-lr-ratio'] = training['min_lr_ratio']
     if method == 'dynamic':
         flags['sv-max-context-len'] = steering['sv_max_context_len']
         flags['reference-max-tokens'] = config.get('teacher_reference_sampling', {}).get('max_response_tokens')
@@ -196,6 +262,8 @@ def training_arguments(config, mode, *, experiment, bank=None):
             flags['sv-prefix-tokens'] = steering['prefix_tokens']
         if steering.get('teacher_layers') is not None:
             flags['sv-teacher-layers'] = ','.join(map(str, steering['teacher_layers']))
+        if steering.get('layer_alphas') is not None:
+            flags['sv-layer-alphas'] = ','.join(map(str, steering['layer_alphas']))
         if steering.get('apply_prefix_tokens') is not None:
             flags['sv-apply-prefix-tokens'] = steering['apply_prefix_tokens']
         if steering.get('apply_low_entropy_quantile') is not None:
@@ -204,10 +272,26 @@ def training_arguments(config, mode, *, experiment, bank=None):
             flags['sv-orth-axes'] = steering['orth_axes']
         if steering.get('zeroleak_gamma') is not None:
             flags['sv-zeroleak-gamma'] = steering['zeroleak_gamma']
+        if steering.get('tangent_gamma') is not None:
+            flags['sv-tangent-gamma'] = steering['tangent_gamma']
+        if steering.get('tangent_err_floor') is not None:
+            flags['sv-tangent-err-floor'] = steering['tangent_err_floor']
         if steering.get('student_sv_path') is not None:
             flags['sv-student-sv-path'] = steering['student_sv_path']
             flags['sv-student-layer'] = steering['student_layer']
             flags['sv-student-alpha'] = steering['student_alpha']
+        if steering.get('frozen_bank') is not None:
+            flags['sv-frozen-bank'] = steering['frozen_bank']
+        if steering.get('variant') is not None:
+            flags['sv-variant'] = steering['variant']
+        if steering.get('disc_alpha') is not None:
+            flags['sv-disc-alpha'] = steering['disc_alpha']
+        if steering.get('eqdepth_disc_bank') is not None:
+            flags['sv-eqdepth-disc-bank'] = steering['eqdepth_disc_bank']
+        if steering.get('disc_min_position') is not None:
+            flags['sv-disc-min-position'] = steering['disc_min_position']
+        if steering.get('style_anchor_coef') is not None:
+            flags['sv-style-anchor-coef'] = steering['style_anchor_coef']
     argv = [mode]
     for flag, value in flags.items():
         if value is not None:
@@ -220,6 +304,7 @@ def training_arguments(config, mode, *, experiment, bank=None):
         'split-a100-rollout': gpu.get('split_a100_rollout', False),
         'sv-protect-math-tokens': method == 'dynamic' and bool(steering.get('protect_math_tokens', False)),
         'sv-per-question': method == 'dynamic' and bool(steering.get('per_question', False)),
+        'mask-repetitive-suffix': method in ('dynamic', 'vanilla') and bool(training.get('mask_repetitive_suffix', False)),
     }
     argv.extend(f'--{flag}' for flag, enabled in switches.items() if enabled)
     return argv

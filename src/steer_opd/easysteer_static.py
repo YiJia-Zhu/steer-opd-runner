@@ -71,7 +71,54 @@ def build_spec(row, gates, vectors, *, operator="slerp", alpha=0.1, mode="fixed_
         apply=ApplySpec(**clause), name=f"static-{row.get('key', row['id'])}")])
 
 
-def engine_options(*,batch_invariant=False):
+def build_multi_spec(row, components, *, mode="fixed_prefix"):
+    """Build a multi-vector SteeringSpec from (name_tag, gates, vectors, operator, alpha) tuples."""
+    if not components:
+        return False
+    require_easysteer()
+    from vllm.model_hooks.steering.api import ApplySpec, SteeringSpec, VectorSpec
+    from vllm.model_hooks.steering.payloads import ConceptPair, DirectionVector
+
+    built = []
+    for tag, gates, vectors, operator, alpha in components:
+        if operator == "norm_add":
+            validate_operator("additive", alpha)
+        elif operator == "deficit_slerp":
+            validate_operator("slerp", alpha)
+        else:
+            validate_operator(operator, alpha if operator == "slerp" else 1.0)
+        if operator in ("slerp", "norm_add", "deficit_slerp") and alpha == 0:
+            continue
+        clause = selector_for_predictions(row, gates, mode=mode)
+        if clause is None:
+            continue
+        if operator == "deficit_slerp":
+            h1 = {layer: pair[0] for layer, pair in vectors.items()}
+            h2 = {layer: pair[1] for layer, pair in vectors.items()}
+            active = {layer for layer in vectors if bool(torch.count_nonzero(h2[layer] - h1[layer]))}
+            if not active:
+                continue
+            payload = ConceptPair(h1={l: h1[l] for l in active}, h2={l: h2[l] for l in active})
+            built.append(VectorSpec(
+                data=payload, layers=sorted(active),
+                algorithm=DEFICIT_SLERP_ALGORITHM,
+                scale=alpha, normalize=False,
+                apply=ApplySpec(**clause), name=f"{tag}-{row.get('key', row['id'])}"))
+        else:
+            vecs = {layer: value for layer, value in vectors.items() if bool(torch.count_nonzero(value))}
+            if not vecs:
+                continue
+            algo = ALGORITHM if operator == "slerp" else (NORM_ADD_ALGORITHM if operator == "norm_add" else "direct")
+            scale = alpha if operator in ("slerp", "norm_add") else 1.0
+            built.append(VectorSpec(
+                data=DirectionVector(vecs), layers=list(vecs),
+                algorithm=algo,
+                scale=scale, normalize=False,
+                apply=ApplySpec(**clause), name=f"{tag}-{row.get('key', row['id'])}"))
+    return SteeringSpec(vectors=built) if built else False
+
+
+def engine_options(*,batch_invariant=False,multi_vector=False):
     require_easysteer()
     site = Path(__file__).resolve().parents[2] / ".runtime/easysteer-plugin"
     if not list(site.glob("steer_opd_easysteer_plugin-*.dist-info/entry_points.txt")):
@@ -88,8 +135,11 @@ def engine_options(*,batch_invariant=False):
     # that process can deadlock in the V2 runner's pinned-memory torch.zeros.
     os.environ['VLLM_WORKER_MULTIPROC_METHOD']='spawn'
     os.environ['VLLM_BATCH_INVARIANT']='1' if batch_invariant else '0'
-    return {"enable_steer_vector":True,"steer_algorithms": ["direct", ALGORITHM, NORM_ADD_ALGORITHM, DEFICIT_SLERP_ALGORITHM], "steer_graph_mode": "split",
+    opts = {"enable_steer_vector":True,"steer_algorithms": ["direct", ALGORITHM, NORM_ADD_ALGORITHM, DEFICIT_SLERP_ALGORITHM], "steer_graph_mode": "split",
             "enable_prefix_caching": False}
+    if multi_vector:
+        opts["steer_multi_vector"] = True
+    return opts
 
 
 def create_engine(model_path, support_size, *, max_model_len,

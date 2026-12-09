@@ -1,13 +1,17 @@
---- a/src/steer_opd/training/overlap_monitor.py
-+++ b/src/steer_opd/training/overlap_monitor.py
-@@ -9,5 +9,5 @@
+diff -ruN a/src/steer_opd/training/overlap_monitor.py c/src/steer_opd/training/overlap_monitor.py
+--- a/src/steer_opd/training/overlap_monitor.py	2026-12-04 13:14:15.203627407 +0800
++++ c/src/steer_opd/training/overlap_monitor.py	2026-12-09 00:13:53.337247973 +0800
+@@ -8,7 +8,7 @@
+ 
  import torch
  
 -from steer_opd.compass_alignment import aligned_metrics
 +from steer_opd.compass_alignment import aligned_metrics, align_response
  from steer_opd.prefix_matching import METRIC_VERSION,RULE_VERSION,P_DEFINITION
  from steer_opd.resumable_core import ROOT,atomic_json
-@@ -62,4 +62,11 @@
+ from steer_opd.static_masks import validate_native_score
+@@ -61,6 +61,13 @@
+ 
  def row_statistics(row,alignment,student,teacher,codecs):
      alignment, teacher = _text_overlap_inputs(alignment, teacher)
 +    if 'reference' in alignment['native_response_ids']:
@@ -19,16 +23,21 @@
 +        alignment = pair
      validate_native_score(student,len(row['token_ids']),codecs['student'].support_size)
      result=aligned_metrics(alignment,student,teacher,codecs['student'],codecs['teacher'])
-@@ -138,5 +145,5 @@
+     valid=torch.isfinite(result['overlap']) & torch.isfinite(result['P_overlap'])
+@@ -137,7 +144,7 @@
+         target=(ROOT/self.plan['output']/'overlap/latest.json' if minimal(self.plan) and keep_model_history(self.plan)
                  else folder/'summary.json')
          atomic_json(target,{'step':step,'student_policy_step':step-1,
 -            'measurement':'same_rollout_pre_update','teacher':'actual_S-T_global_steered_teacher',
 +            'measurement':'same_rollout_pre_update','teacher':'unsteered_teacher',
              'metric_version':METRIC_VERSION,'matching_rule_version':RULE_VERSION,
              'P_overlap_definition':P_DEFINITION,'normalization':'original_probabilities_no_top16_renormalization',
---- a/src/steer_opd/training/scorer_service.py
-+++ b/src/steer_opd/training/scorer_service.py
-@@ -45,6 +45,5 @@
+             'entropy_definition':'Top16 conditional entropy in nats, valid native student positions; not full-vocabulary entropy',
+diff -ruN a/src/steer_opd/training/scorer_service.py c/src/steer_opd/training/scorer_service.py
+--- a/src/steer_opd/training/scorer_service.py	2026-12-04 22:21:23.853776267 +0800
++++ c/src/steer_opd/training/scorer_service.py	2026-12-09 00:13:53.338247981 +0800
+@@ -44,8 +44,7 @@
+ def run_role(plan,folder,role):
      from transformers import AutoTokenizer
      from steer_opd.compass_alignment import ByteLevelCodec
 -    from steer_opd.easysteer_static import fixed_prefix_scores,build_spec
@@ -36,7 +45,9 @@
 +    from steer_opd.easysteer_static import fixed_prefix_scores
      from steer_opd.training.scoring import validate_assets
      from steer_opd.training.sleep_engine import create_sleep_engine,FrozenEngineResidency
-@@ -65,11 +64,4 @@
+     assets=validate_assets(plan)
+@@ -64,13 +63,6 @@
+             tensor_parallel_size=scorer_tp(s, role), memory=memory, batch_invariant=role=='student_anchor',
              enforce_eager=teacher_tp1, disable_autotune=teacher_tp1, startup_seconds=startup_seconds)
      residency=FrozenEngineResidency(engine,idle_state=frozen_idle_state(plan,role))
 -    vectors=None
@@ -48,7 +59,9 @@
 -        vectors,_=candidate_vectors(bank,{'id':'global'},condition)
      with phase(logs,f'{role}_initial_sleep',idle_state=residency.idle_state):residency.sleep()
      atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':residency.state,'pid':os.getpid(),'plan_binding':plan['binding']})
-@@ -100,8 +92,6 @@
+     previous=None;pending=None
+@@ -99,10 +91,8 @@
+                 if any(len(r['prompt_token_ids'])+len(r['token_ids'])+1>s['score_max_model_len'] for r in rows):
                      raise ValueError('Native scoring context exceeded; never truncate a student trajectory silently')
                  usable=[i for i,r in enumerate(rows) if r['token_ids']];active=[rows[i] for i in usable]
 -                specs=[build_spec(r,[True]*len(r['token_ids']),vectors,operator=s['operator'],alpha=s['alpha'])
@@ -58,7 +71,9 @@
 +                    scores=fixed_prefix_scores(engine,active,[False]*len(active),include_sampled=True) if active else []
                  values=[torch.empty(0) for _ in rows]
                  for i,score in zip(usable,scores):values[i]=score['sampled_logps'].float().cpu()
-@@ -116,9 +106,15 @@
+                 if role=='teacher' and s.get('monitor_overlap'):
+@@ -115,11 +105,17 @@
+                         'plan_binding':plan['binding'],
                          'sha256':file_sha256(target/'top16.pt.gz'),'assets':assets,
                          'source_ids':request['source_ids']})
 +                extra_receipt={}
@@ -75,15 +90,20 @@
 +                    'source_ids':request['source_ids'],'assets':assets,**extra_receipt})
              pending=None
          time.sleep(.05)
---- a/src/steer_opd/training/scoring.py
-+++ b/src/steer_opd/training/scoring.py
-@@ -6,5 +6,4 @@
+ 
+diff -ruN a/src/steer_opd/training/scoring.py c/src/steer_opd/training/scoring.py
+--- a/src/steer_opd/training/scoring.py	2026-12-05 21:32:01.551167305 +0800
++++ c/src/steer_opd/training/scoring.py	2026-12-09 00:13:53.340247997 +0800
+@@ -5,7 +5,6 @@
+ 
  from steer_opd.checkpoint_identity import checkpoint_content_id
  from steer_opd.compass_alignment import ByteLevelCodec
 -from steer_opd.direction_bank import file_sha256
  from steer_opd.math_data import prompt_ids
  from steer_opd.resumable_core import ROOT, read_json
-@@ -24,20 +23,14 @@
+ from steer_opd.training.config import TrainingLossConfig
+@@ -23,29 +22,23 @@
+ 
  def validate_assets(plan):
      s = plan['settings']
 -    path = ROOT/s['sv_bank']
@@ -110,30 +130,36 @@
 +        model_ids['student_anchor'] = model_ids['student']
          def family(path):
              cfg=read_json(path/'config.json');cfg=cfg.get('text_config',cfg)
-@@ -46,5 +39,5 @@
+             return cfg['model_type'].replace('_moe','')
+         if family(reference) != family(ROOT/plan['teacher']):
              raise ValueError('Ref must belong to the teacher release family')
      from steer_opd.stage_contracts import codec_key
 -    return {'model_content_ids': model_ids, 'sv_bank_sha256': file_sha256(path),
 +    return {'model_content_ids': model_ids, 'sv_bank_sha256': None,
              'codecs':{role:codec_key(codec) for role,codec in codecs_for_plan(plan).items()}}
  
---- a/src/steer_opd/training/verl_entry.py
-+++ b/src/steer_opd/training/verl_entry.py
-@@ -2,4 +2,5 @@
+ 
+diff -ruN a/src/steer_opd/training/verl_entry.py c/src/steer_opd/training/verl_entry.py
+--- a/src/steer_opd/training/verl_entry.py	2026-12-08 23:46:51.997073846 +0800
++++ c/src/steer_opd/training/verl_entry.py	2026-12-09 00:15:08.099849192 +0800
+@@ -1,6 +1,7 @@
+ """Prepare/check a VERL recipe; training requires --run and a matching GPU receipt."""
  import argparse
  from dataclasses import replace
 +import fcntl
  import hashlib
  import json
-@@ -237,6 +238,37 @@
+ import os
+@@ -236,10 +237,41 @@
+     if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
              or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
              or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
 -            or plan['training_loss']['loss_type']!='traditional_opd'):
 +            or plan['training_loss']['loss_type'] not in ('traditional_opd', 'compass_opd', 'self_contrastive_opd')
 +            or plan.get('teacher_steering') is not False or s['alpha'] != 0 or s['sv_bank'] is not None):
          raise ValueError('Fresh formal start requires the authorized 1024-question pool, at most 64 steps and batch32 x4 OPD recipe')
-+
-+
+ 
+ 
 +def completed_baseline(plan):
 +    from steer_opd.training.retention import recover_checkpoint
 +    root = ROOT / plan['output']
@@ -162,9 +188,13 @@
 +        if not responses_complete(root, step):
 +            return False
 +    return recover_checkpoint(checkpoints, plan) == checkpoints / f'global_step_{step}'
- 
- 
-@@ -317,5 +349,6 @@
++
++
+ def check_flash_attention_runtime():
+     """Reject a CUDA major-version mismatch before the model processes start."""
+     from torch.version import cuda
+@@ -316,7 +348,8 @@
+     parser.add_argument('--run-name');parser.add_argument('--teacher-layer',type=int,default=29)
      parser.add_argument('--train-output-root',help='Training output root; default project outputs/, other stages stay in outputs/')
      parser.add_argument('--operator',choices=['slerp','additive'],default='slerp')
 -    parser.add_argument('--alpha',type=float,default=.1);parser.add_argument('--sv-bank')
@@ -172,7 +202,32 @@
 +    parser.add_argument('--sft-checkpoint', help='Initialize standard OPD with weights from a saved SFT model')
      from steer_opd.generation_policy import DEFAULT_MAX_GENERATION_LENGTH,DEFAULT_STUDENT_PRESENCE_PENALTY
      parser.add_argument('--presence-penalty',type=float,default=DEFAULT_STUDENT_PRESENCE_PENALTY,help='Student generation penalty for training rollouts and validation; OPD and Top16 use raw model probabilities')
-@@ -425,16 +458,38 @@
+     parser.add_argument('--anchor-coef',type=float,default=.5)
+@@ -333,6 +366,12 @@
+     parser.add_argument('--overlap-metrics',action='store_true')
+     parser.add_argument('--resume-from')
+     parser.add_argument('--learning-rate', type=float, default=VerlSettings.learning_rate)
++    parser.add_argument('--lr-scheduler', choices=['constant','cosine'], default='constant',
++                        help='Actor learning rate schedule (constant or cosine)')
++    parser.add_argument('--min-lr-ratio', type=float, default=None,
++                        help='Minimum LR ratio in [0, 1] when --lr-scheduler=cosine')
++    parser.add_argument('--mask-repetitive-suffix', action='store_true',
++                        help='Mask trailing repetitive n-gram loop suffixes from response_mask while keeping valid prefixes')
+     parser.add_argument('--max-response-length', type=int, default=VerlSettings.max_response_length)
+     parser.add_argument('--evaluation-max-response-length', type=int, default=DEFAULT_MAX_GENERATION_LENGTH,
+                         help='Maximum new tokens for bare-student evaluation (default: %(default)s)')
+@@ -396,7 +435,8 @@
+         actor_activation_offload=not args.no_actor_activation_offload,
+         keep_teacher_resident=args.keep_teacher_resident,
+         split_a100_rollout=args.split_a100_rollout,
+-        learning_rate=args.learning_rate, max_response_length=args.max_response_length,
++        learning_rate=args.learning_rate, lr_scheduler=args.lr_scheduler, min_lr_ratio=args.min_lr_ratio,
++        mask_repetitive_suffix=bool(args.mask_repetitive_suffix), max_response_length=args.max_response_length,
+         score_max_model_len=args.score_max_model_len,
+         evaluation_max_response_length=args.evaluation_max_response_length,
+         train_batch_size=args.batch_size if args.batch_size is not None else (len(students) if args.acceptance_run else 32),
+@@ -424,18 +464,40 @@
+         validate_formal_plan(plan)
          print(json.dumps({'plan':plan,'verl_overrides':verl_overrides(plan)},ensure_ascii=False,indent=2))
          return
 +    student_ready = True
@@ -215,9 +270,12 @@
 +        return
      if args.acceptance_run:validate_acceptance_plan(plan)
      if args.acceptance_run or args.run:
---- a/src/steer_opd/training/verl_plan.py
-+++ b/src/steer_opd/training/verl_plan.py
-@@ -62,7 +62,7 @@
+         from steer_opd.training.storage import require_training_space
+diff -ruN a/src/steer_opd/training/verl_plan.py c/src/steer_opd/training/verl_plan.py
+--- a/src/steer_opd/training/verl_plan.py	2026-12-08 23:46:51.999073862 +0800
++++ c/src/steer_opd/training/verl_plan.py	2026-12-09 00:15:08.075848999 +0800
+@@ -61,9 +61,12 @@
+     max_response_length: int = DEFAULT_MAX_GENERATION_LENGTH
      score_max_model_len: int = 24576
      teacher_layer: int = 29
 -    alpha: float = 0.1
@@ -225,9 +283,38 @@
      operator: str = 'slerp'
 -    sv_bank: str = DEFAULT_BANK
 +    sv_bank: str | None = None
++    lr_scheduler: str = 'constant'
++    min_lr_ratio: float | None = None
++    mask_repetitive_suffix: bool = False
      teacher_memory: float = 0.75
      reference_memory: float = 0.06
-@@ -209,6 +209,8 @@
+     anchor_memory: float = 0.18
+@@ -130,6 +133,11 @@
+             raise ValueError('Evaluation response length must be a positive integer')
+         if not 0 <= self.teacher_layer < 40:raise ValueError('Invalid teacher block')
+         validate_operator(self.operator, self.alpha)
++        if self.lr_scheduler not in ('constant', 'cosine'):
++            raise ValueError('lr_scheduler must be constant or cosine')
++        if self.min_lr_ratio is not None:
++            if self.lr_scheduler != 'cosine' or not 0.0 <= float(self.min_lr_ratio) <= 1.0:
++                raise ValueError('min_lr_ratio requires cosine lr_scheduler and a value in [0, 1]')
+         if not 0 < self.learning_rate < 1:raise ValueError('Invalid learning rate')
+         if self.score_max_model_len <= 1024 + self.max_response_length:
+             raise ValueError('Leave room for teacher retokenization and one completion token')
+@@ -188,6 +196,11 @@
+         deployment.pop('keep_teacher_resident')
+     if not settings.split_a100_rollout:
+         deployment.pop('split_a100_rollout')
++    if settings.lr_scheduler == 'constant':
++        deployment.pop('lr_scheduler')
++        deployment.pop('min_lr_ratio')
++    if not settings.mask_repetitive_suffix:
++        deployment.pop('mask_repetitive_suffix')
+     if settings.gpu_profile is None:
+         deployment.pop('gpu_profile')
+     else:
+@@ -208,8 +221,10 @@
+             'tokenizer_paths': experiment['tokenizer_paths'], 'seed': 42, 'input_sha256': hashes,
              'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
              'training_ids_sha256':digest(ids),'question_source_sha256':hashes[str(questions.relative_to(ROOT))],
 -            'automatic_evaluation': settings.monitor_evaluation, 'steering_role': 'teacher', 'direction': 'S-T',
@@ -238,9 +325,58 @@
 +            'granularity': None, 'gate': None, 'strength_policy': 'disabled',
              'student_rollout_steering': False, 'student_training_steering': False,
              'request_seed_policy': SEED_POLICY,
---- a/src/steer_opd/training/verl_trainer.py
-+++ b/src/steer_opd/training/verl_trainer.py
-@@ -120,5 +120,6 @@
+             'student_logprob_source': STUDENT_LOGPROB_SOURCE,
+@@ -427,6 +442,11 @@
+         overrides['actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling'] = False
+     if s.get('actor_activation_offload') is False:
+         overrides['actor_rollout_ref.model.enable_activation_offload'] = False
++    if s.get('lr_scheduler', 'constant') == 'cosine':
++        overrides['actor_rollout_ref.actor.optim.lr_scheduler_type'] = 'cosine'
++        overrides['actor_rollout_ref.actor.optim.total_training_steps'] = s['total_steps']
++        if s.get('min_lr_ratio') is not None:
++            overrides['actor_rollout_ref.actor.optim.min_lr_ratio'] = float(s['min_lr_ratio'])
+     if s['monitor_evaluation'] and plan.get('automatic_evaluation', True):
+         if response_width > training_length:
+             # The per-request cap controls generation. The shared worker must also fit the longer output.
+diff -ruN a/src/steer_opd/training/verl_trainer.py c/src/steer_opd/training/verl_trainer.py
+--- a/src/steer_opd/training/verl_trainer.py	2026-12-08 23:46:52.001073879 +0800
++++ c/src/steer_opd/training/verl_trainer.py	2026-12-09 12:16:29.957395620 +0800
+@@ -97,6 +97,33 @@
+                     masks, counts = training_masks(batch, rows, scored, self.scorer.codecs['student'],
+                                                     self.p0_gold, protocol['alignment'])
+                 event(self.log_folder, 'p0_rollout_health', step=self.global_steps, **counts)
++            elif self.steer_plan['settings'].get('mask_repetitive_suffix'):
++                import torch
++                from steer_opd.generation_policy import REPETITION_DETECTION
++                masks = torch.ones_like(batch.batch['response_mask'], dtype=torch.bool)
++                eos_set = set(self.scorer.codecs['student'].eos)
++                repeats = REPETITION_DETECTION['min_count']
++                min_w, max_w_cfg = REPETITION_DETECTION['min_pattern_size'], REPETITION_DETECTION['max_pattern_size']
++                m_trajs = fm_trajs = tot_toks = m_toks = 0
++                for idx_m, r_m in enumerate(rows):
++                    toks = r_m['token_ids']; n_m = len(toks); tot_toks += n_m
++                    stop_id = r_m.get('sampled_stop_id')
++                    if n_m == 0 or (stop_id is not None and stop_id == toks[-1] and stop_id in eos_set):
++                        continue
++                    mw = next((w for w in range(min_w, min(max_w_cfg, n_m // repeats) + 1)
++                               if toks[-w * repeats:] == toks[-w:] * repeats), None)
++                    if mw is None:
++                        continue
++                    keep = n_m - mw * repeats
++                    while keep > 0 and toks[keep - 1] == toks[keep - 1 + mw]:
++                        keep -= 1
++                    if keep < n_m:
++                        masks[idx_m, keep:n_m] = False
++                        m_trajs += 1; fm_trajs += int(keep == 0); m_toks += (n_m - keep)
++                event(self.log_folder, 'repetitive_suffix_mask_stats', step=self.global_steps,
++                      trajectories=len(rows), masked_trajectories=m_trajs, fully_masked_trajectories=fm_trajs,
++                      total_tokens=tot_toks, masked_tokens=m_toks,
++                      masked_token_fraction=round(m_toks / tot_toks, 6) if tot_toks else 0.0)
+             attach_advantages(batch,scored,TrainingLossConfig(**self.steer_plan['training_loss']), training_masks=masks)
+             self.handover.require_student()
+             with phase(self.log_folder,'student_update',step=self.global_steps,
+@@ -119,7 +146,8 @@
+             if self.steer_plan.get('run_purpose')=='formal_training' and self.global_steps==self.steer_plan.get('resume_source',{}).get('step',0)+1:
                  atomic_json(ROOT/self.steer_plan['output']/'metadata/formal_runtime_acceptance.json',{
                      'status':'passed','plan_binding':self.steer_plan['binding'],'actual_step':self.global_steps,
 -                    'trajectories':trajectories,'loss_type':'traditional_opd','resource_mode':self.steer_plan['resource_mode'],
@@ -248,3 +384,4 @@
 +                    'scoring_roles':self.scorer.roles,'teacher_steering':False,'resource_mode':self.steer_plan['resource_mode'],
                      'student_logprob_source':STUDENT_LOGPROB_SOURCE,
                      'validation_scope':'full-batch generation, scoring, handover and finite optimizer update',
+                     'numeric_equivalence':'not_claimed; rollout/actor discrepancy logged per step'})

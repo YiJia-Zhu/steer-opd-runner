@@ -14,7 +14,7 @@ def frozen_idle_state(plan, role):
 
 
 def create_sleep_engine(model_path,support_size,*,max_model_len,tensor_parallel_size,memory,batch_invariant=False,
-                        enforce_eager=False,disable_autotune=False,startup_seconds=600):
+                        multi_vector=False,enforce_eager=False,disable_autotune=False,startup_seconds=600):
     import torch
     from steer_opd.easysteer_static import require_easysteer_gpu,engine_options
     from steer_opd.experiment_runtime import compute_required,engine_startup_guard,cuda_toolkit
@@ -25,7 +25,7 @@ def create_sleep_engine(model_path,support_size,*,max_model_len,tensor_parallel_
     os.environ['CUDA_HOME']=str(cuda)
     os.environ['PATH']=os.pathsep.join([str(Path(sys.prefix)/'bin'),str(cuda/'bin'),os.environ.get('PATH','')])
     os.environ['STEER_OPD_STATIC_SUPPORT']=str(support_size)
-    options=engine_options(batch_invariant=batch_invariant)
+    options=engine_options(batch_invariant=batch_invariant,multi_vector=multi_vector)
     options['enable_prefix_caching']=False
     if startup_seconds>600:options['safetensors_load_strategy']='eager'
     if tensor_parallel_size>1 or disable_autotune:options['enable_flashinfer_autotune']=False
