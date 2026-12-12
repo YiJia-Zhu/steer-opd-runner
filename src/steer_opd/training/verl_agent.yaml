@@ -1,2 +1,0 @@
-- name: steer_opd_single_turn
-  _target_: steer_opd.training.verl_agent.TrajectorySeedAgentLoop

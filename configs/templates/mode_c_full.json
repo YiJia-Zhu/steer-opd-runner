@@ -1,0 +1,58 @@
+{
+  "method": "mode_c",
+  "schedule": "full",
+  "run_name": "job_mode_c_full",
+  "out_root": "outputs",
+  "gpu": {
+    "ids": [
+      0
+    ],
+    "profile": "single-gpu-shared",
+    "split_a100_rollout": false,
+    "wait_seconds": 3600
+  },
+  "training": {
+    "loss": "loss_a",
+    "learning_rate": 1e-06,
+    "total_steps": 64,
+    "batch_size": 32,
+    "rollouts_per_question": 4,
+    "seed": 42
+  },
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "presence_penalty": 0.0,
+    "max_response_tokens": 16384,
+    "score_context_tokens": 24576
+  },
+  "diag_metrics": true,
+  "cal": {
+    "op": "op_a",
+    "w": 0.1,
+    "layer_id": 29,
+    "vec_file": null,
+    "preparation": {
+      "max_context_tokens": 24575,
+      "teacher_max_response_tokens": 16384,
+      "student_max_response_tokens": 16384,
+      "teacher_presence_penalty": 2.0
+    }
+  },
+  "evaluation": {
+    "max_response_tokens": 16384,
+    "before_training": true,
+    "every": 16,
+    "benchmarks": {
+      "MATH-500": 500,
+      "AIME2025": 30
+    },
+    "samples_per_question": 1
+  },
+  "checkpoint": {
+    "archive_every": 8,
+    "retention": "stepwise_latest_state_v1"
+  },
+  "data_dir": "local/train"
+}

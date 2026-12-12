@@ -1,0 +1,2 @@
+- name: rt_turn_b
+  _target_: rt_core.engine.diag_agent.Top16AgentLoop

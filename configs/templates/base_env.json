@@ -1,0 +1,17 @@
+{
+  "id": "rt_base",
+  "student": "assets/models/Qwen3-4B",
+  "teacher": "assets/models/Qwen3.5-35B-A3B",
+  "tokenizer_paths": {
+    "student": "assets/models/Qwen3-4B",
+    "teacher": "assets/tok_ref"
+  },
+  "data_dir": "local/train",
+  "input_data_dir": "local/train",
+  "run_dir": "outputs/base",
+  "question_source": "local/train/questions_source.json",
+  "base_question_source": "local/train/questions_source.json",
+  "local_dataset": "local/dataset",
+  "retention_policy": "minimal_v1",
+  "execution_hold": "awaiting_user_approval"
+}

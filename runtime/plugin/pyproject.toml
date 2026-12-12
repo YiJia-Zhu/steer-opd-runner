@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rt-core-plugin"
+version = "0.1.0"
+description = "Runtime plugin hooks"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+rt_core_hooks = "rt_core.plugin_hooks:register"
+
+[tool.setuptools]
+packages = []

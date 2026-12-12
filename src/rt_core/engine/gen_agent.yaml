@@ -1,0 +1,2 @@
+- name: rt_turn_a
+  _target_: rt_core.engine.gen_agent.TrajectorySeedAgentLoop

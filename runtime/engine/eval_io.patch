@@ -1,0 +1,143 @@
+--- a/src/rt_core/runtime_util.py
++++ b/src/rt_core/runtime_util.py
+@@ -64,7 +64,7 @@
+ 
+ def child_environment(python=None):
+     env={**os.environ, 'PYTHONHASHSEED':'42', 'PYTHONUNBUFFERED':'1', 'VLLM_WORKER_MULTIPROC_METHOD':'spawn',
+-            'PYTHONPATH':os.pathsep.join([str(ROOT/'src'),str(ROOT/'.runtime/rt-plugin')])}
++            'PYTHONPATH':os.pathsep.join([str(Path(__file__).resolve().parents[1]),str(ROOT/'.runtime/rt-plugin')])}
+     prefix=Path(python or sys.executable).parent.parent
+     cuda=cuda_toolkit(prefix)
+     env['CUDA_HOME']=str(cuda)
+--- a/src/rt_core/engine/resume_io.py
++++ b/src/rt_core/engine/resume_io.py
+@@ -27,9 +27,14 @@
+     old={k:v for k,v in source['settings'].items() if k not in ignore}
+     new={k:v for k,v in plan['settings'].items() if k not in ignore}
+     if old!=new or source['assets']!=plan['assets']:raise ValueError('Resume hyperparameters or assets changed')
++    def computation_sha(frozen, name):
++        suffix = ('src', 'rt_core', 'training', name)
++        matches = [sha for path, sha in frozen['implementation_sha256'].items() if Path(path).parts[-4:] == suffix]
++        if len(matches) != 1:
++            raise ValueError(f'Resume requires one frozen computation source for {name}')
++        return matches[0]
+     for name in ('loss_fn.py','train_adapt.py','loss_cfg.py','idle_engine.py'):
+-        key='src/rt_core/engine/'+name
+-        if source['implementation_sha256'][key]!=plan['implementation_sha256'][key]:
++        if computation_sha(source, name) != computation_sha(plan, name):
+             raise ValueError(f'Resume changes training computation: {name}')
+     frozen=ROOT/plan['output']/'meta/spec.json'
+     if frozen.exists():
+--- a/src/rt_core/engine/train_entry.py
++++ b/src/rt_core/engine/train_entry.py
+@@ -49,7 +49,7 @@
+                 actual=source.parent/item.name
+                 if not actual.is_file() or actual.read_bytes()!=expected:raise ValueError(f'Pinned VERL source changed: {item.name}')
+     sys.path.insert(0,str(source))
+-    os.environ['PYTHONPATH']=os.pathsep.join([str(source),str(ROOT/'src'),os.environ.get('PYTHONPATH','')])
++    os.environ['PYTHONPATH']=os.pathsep.join([str(source),str(Path(__file__).resolve().parents[2]),os.environ.get('PYTHONPATH','')])
+     return source
+ 
+ 
+@@ -125,6 +125,32 @@
+     return path
+ 
+ 
++def use_frozen_runtime(path):
++    ""
++    path = Path(path)
++    if not path.is_file():
++        return
++    frozen = read_json(path)
++    suffix = Path('src/rt_core/engine/train_entry.py')
++    entries = [name for name in frozen['implementation_sha256'] if Path(name).parts[-4:] == suffix.parts]
++    if len(entries) != 1:
++        raise ValueError('Prepared plan must identify one training entry point')
++    entry = (ROOT / entries[0]).resolve()
++    if entry == Path(__file__).resolve():
++        return
++    src = entry.parents[2]
++    if src != ROOT/'src' and not (src.name == 'src' and src.parent.parent in
++                                  (ROOT/'.runtime/training', ROOT/'.runtime/baselines')):
++        raise ValueError('Unrecognized frozen training source')
++    if (frozen['binding'] != digest({k:v for k,v in frozen.items() if k != 'binding'})
++            or hashlib.sha256(entry.read_bytes()).hexdigest() != frozen['implementation_sha256'][entries[0]]):
++        raise ValueError('Frozen training plan or entry point changed')
++    if not (src / 'rt_core/__init__.py').is_file():
++        raise FileNotFoundError(f'Frozen training package source links do not resolve: {src}')
++    env = {**os.environ, 'PYTHONPATH': os.pathsep.join([str(src), os.environ.get('PYTHONPATH','')])}
++    os.execve(sys.executable, [sys.executable, '-m', 'rt_core.engine.train_entry', *sys.argv[1:]], env)
++
++
+ def validate_plan(plan):
+     if plan['binding']!=digest({k:v for k,v in plan.items() if k!='binding'}):
+         raise ValueError('Frozen training plan content identity changed')
+@@ -315,6 +341,7 @@
+     parser.add_argument('--formal-start',action='store_true',help=argparse.SUPPRESS)
+     args=parser.parse_args()
+     if args.execute_prepared:
++        use_frozen_runtime(args.execute_prepared)
+         plan=read_json(args.execute_prepared)
+         if args.acceptance_run:validate_acceptance_plan(plan)
+         elif args.formal_start:validate_formal_plan(plan)
+@@ -386,6 +413,8 @@
+     experiment=read_json(ROOT/args.config)
+     if args.out_root:experiment['out_root']=args.out_root
+     plan=build_verl_plan(experiment,settings,loss)
++    if args.prepare or args.run or args.acceptance_run:
++        use_frozen_runtime(ROOT / plan['output'] / 'meta/spec.json')
+     if args.acceptance_run:plan['run_purpose']='two_step_gpu_acceptance'
+     else:plan['run_purpose']='formal_training'
+     if args.plan_only:
+--- a/src/rt_core/engine/plan_builder.py
++++ b/src/rt_core/engine/plan_builder.py
+@@ -243,8 +243,12 @@
+ 
+     from rt_core.engine.eval_sets import benchmark_rows
+     _,plan['evaluation']=benchmark_rows(original)
++    if settings.monitor_evaluation:
++        from rt_core.eval_records import FORMAT
++        plan['evaluation_response_format'] = FORMAT
+     plan['input_sha256'].update(plan['evaluation']['sources'])
+-    sources = [*Path(__file__).resolve().parent.glob('*.py'),
++    sources = [Path(__file__).resolve().parents[1]/'runtime_util.py', Path(__file__).resolve().parents[1]/'eval_records.py',
++               *Path(__file__).resolve().parent.glob('*.py'),
+                *Path(__file__).resolve().parent.glob('*.yaml'), ROOT/'src/rt_core/span_align.py',
+                ROOT/'src/rt_core/score_backend.py', ROOT/'src/rt_core/backend_worker.py',
+                ROOT/'scripts/gpu_dispatch.py', ROOT/'src/rt_core/gen_policy.py',
+@@ -451,6 +455,9 @@
+         overrides.update({'trainer.max_actor_ckpt_to_keep':None,
+             'trainer.rollout_data_dir':None,'trainer.validation_data_dir':None,
+             'trainer.log_val_generations':0})
++    if plan.get('evaluation_response_format'):
++        overrides['trainer.validation_data_dir'] = str(root/'eval/out')
++        overrides['trainer.log_val_generations'] = 0
+     if plan.get('resume_source') and not (root/'checkpoints/latest_checkpointed_iteration.txt').exists():
+         overrides.update({'trainer.resume_mode':'resume_path',
+                           'trainer.resume_from_path':str(ROOT/plan['resume_source']['checkpoint'])})
+--- a/src/rt_core/engine/eval_grade.py
++++ b/src/rt_core/engine/eval_grade.py
+@@ -6,6 +6,9 @@
+         if not ground_truth:raise ValueError('Benchmark gold answer is missing')
+         from verl.utils.reward_score.math_verify import compute_score as verify_math
+         acc=float(verify_math(solution_str,str(ground_truth),timeout=10.))
+-        return {'score':acc,'acc':acc}
++        result = {'score': acc, 'acc': acc}
++        if extra_info and 'question_id' in extra_info:
++            result['eval_question_id'] = extra_info['question_id']
++        return result
+     if data_source!='rt_core':raise ValueError(f'Unknown reward data source: {data_source}')
+     return 0.0
+--- a/src/rt_core/engine/train_loop.py
++++ b/src/rt_core/engine/train_loop.py
+@@ -27,7 +27,9 @@
+     from verl.trainer.main_ppo_v0 import BaseTaskRunner
+     from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+ 
+-    class SteerTrainer(RayPPOTrainer):
++    from rt_core.eval_records import EvaluationTextMixin
++
++    class SteerTrainer(EvaluationTextMixin, RayPPOTrainer):
+         def init_workers(self):
+             self.scorer.ensure_asleep()
+             self.log_folder=ROOT/self.job_plan['output']/'logs'

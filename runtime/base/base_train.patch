@@ -1,0 +1,379 @@
+--- a/src/rt_core/engine/diag_monitor.py
++++ b/src/rt_core/engine/diag_monitor.py
+@@ -8,7 +8,7 @@
+ 
+ import torch
+ 
+-from rt_core.span_align import aligned_metrics
++from rt_core.span_align import aligned_metrics, align_response
+ from rt_core.prefix_map import METRIC_VERSION,RULE_VERSION,P_DEFINITION
+ from rt_core.core_io import ROOT,atomic_json
+ from rt_core.pos_masks import validate_native_score
+@@ -61,6 +61,13 @@
+ 
+ def row_statistics(row,alignment,student,teacher,codecs):
+     alignment, teacher = _text_overlap_inputs(alignment, teacher)
++    if 'reference' in alignment['native_response_ids']:
++
++        pair = align_response(row['token_ids'], codecs['student'], {'teacher': codecs['teacher']},
++                              invalid_utf8='mask')
++        if pair['native_response_ids']['teacher'] != alignment['native_response_ids']['teacher']:
++            raise ValueError('Teacher prefix differs between overlap and RefAlign scoring')
++        alignment = pair
+     validate_native_score(student,len(row['token_ids']),codecs['student'].support_size)
+     result=aligned_metrics(alignment,student,teacher,codecs['student'],codecs['teacher'])
+     valid=torch.isfinite(result['overlap']) & torch.isfinite(result['P_overlap'])
+@@ -137,7 +144,7 @@
+         target=(ROOT/self.plan['output']/'diag/latest.json' if minimal(self.plan) and keep_model_history(self.plan)
+                 else folder/'summary.json')
+         atomic_json(target,{'step':step,'student_policy_step':step-1,
+-            'measurement':'same_rollout_pre_update','teacher':'ref_mode_c',
++            'measurement':'same_rollout_pre_update','teacher':'unsteered_teacher',
+             'metric_version':METRIC_VERSION,'matching_rule_version':RULE_VERSION,
+             'P_overlap_definition':P_DEFINITION,'normalization':'original_probabilities_no_top16_renormalization',
+             'entropy_definition':'Top16 conditional entropy in nats, valid native student positions; not full-vocabulary entropy',
+--- a/src/rt_core/engine/score_srv.py
++++ b/src/rt_core/engine/score_srv.py
+@@ -44,8 +44,7 @@
+ def run_role(plan,folder,role):
+     from transformers import AutoTokenizer
+     from rt_core.span_align import ByteLevelCodec
+-    from rt_core.score_backend import fixed_prefix_scores,build_spec
+-    from rt_core.score_batch import candidate_vectors
++    from rt_core.score_backend import fixed_prefix_scores
+     from rt_core.engine.score_prep import validate_assets
+     from rt_core.engine.idle_engine import create_sleep_engine,FrozenEngineResidency
+     assets=validate_assets(plan)
+@@ -64,13 +63,6 @@
+             tensor_parallel_size=scorer_tp(s, role), memory=memory, batch_invariant=role=='student_anchor',
+             enforce_eager=teacher_tp1, disable_autotune=teacher_tp1, startup_seconds=startup_seconds)
+     residency=FrozenEngineResidency(engine,idle_state=frozen_idle_state(plan,role))
+-    vectors=None
+-    if role=='teacher':
+-        bank=torch.load(ROOT/s['vec_file'],map_location='cpu',weights_only=True)
+-        condition={'direction':'S-T','granularity':'global','operator':s['operator'],
+-                   'alpha':s['alpha'],'layers':[s['layer_id']]}
+-        if s['operator']=='op_b':condition['additive_scaling']='raw_mean_difference_v1'
+-        vectors,_=candidate_vectors(bank,{'id':'global'},condition)
+     with phase(logs,f'{role}_initial_sleep',idle_state=residency.idle_state):residency.sleep()
+     atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':residency.state,'pid':os.getpid(),'plan_binding':plan['binding']})
+     previous=None;pending=None
+@@ -99,10 +91,8 @@
+                 if any(len(r['prompt_token_ids'])+len(r['token_ids'])+1>s['score_max_model_len'] for r in rows):
+                     raise ValueError('Native scoring context exceeded; never truncate a student trajectory silently')
+                 usable=[i for i,r in enumerate(rows) if r['token_ids']];active=[rows[i] for i in usable]
+-                specs=[build_spec(r,[True]*len(r['token_ids']),vectors,operator=s['operator'],alpha=s['alpha'])
+-                       if role=='teacher' else False for r in active]
+                 with phase(logs,f'{role}_model_scoring',trajectories=len(active)):
+-                    scores=fixed_prefix_scores(engine,active,specs,include_sampled=True) if active else []
++                    scores=fixed_prefix_scores(engine,active,[False]*len(active),include_sampled=True) if active else []
+                 values=[torch.empty(0) for _ in rows]
+                 for i,score in zip(usable,scores):values[i]=score['sampled_logps'].float().cpu()
+                 if role=='teacher' and s.get('enable_diag'):
+@@ -115,11 +105,17 @@
+                         'plan_binding':plan['binding'],
+                         'sha256':file_sha256(target/'top16.pt.gz'),'assets':assets,
+                         'source_ids':request['source_ids']})
++                extra_receipt={}
++                if role=='teacher' and plan['training_loss']['loss_type']=='loss_c':
++                    from rt_core.engine.aux_contrast import score_masked_teacher
++                    c_values=score_masked_teacher(engine,codec,rows,usable,active,logs,pending)
++                    atomic_torch(target/'contrastive_logps.pt',c_values)
++                    extra_receipt['contrastive_sha256']=file_sha256(target/'contrastive_logps.pt')
+                 atomic_torch(target/'observed_logps.pt',values)
+                 atomic_json(done,{'request_id':pending,'request_schema':REQUEST_SCHEMA,
+                     'plan_binding':plan['binding'],'role':role,
+                     'sha256':file_sha256(target/'observed_logps.pt'),
+-                    'source_ids':request['source_ids'],'assets':assets})
++                    'source_ids':request['source_ids'],'assets':assets,**extra_receipt})
+             pending=None
+         time.sleep(.05)
+ 
+--- a/src/rt_core/engine/score_prep.py
++++ b/src/rt_core/engine/score_prep.py
+@@ -5,7 +5,6 @@
+ 
+ from rt_core.ckpt_hash import checkpoint_content_id
+ from rt_core.span_align import ByteLevelCodec
+-from rt_core.vec_store import file_sha256
+ from rt_core.task_data import prompt_ids
+ from rt_core.core_io import ROOT, read_json
+ from rt_core.engine.loss_cfg import TrainingLossConfig
+@@ -23,29 +22,23 @@
+ 
+ def validate_assets(plan):
+     s = plan['settings']
+-    path = ROOT/s['vec_file']
+-    bank = torch.load(path, map_location='cpu', weights_only=True)
++    if plan.get('ref_cal_enabled') is not False or s['operator'] != 'op_a' or s['alpha'] != 0 or s['vec_file'] is not None:
++        raise ValueError('Native baselines require an unsteered teacher and no SV bank')
+     model_ids = {role: checkpoint_content_id(ROOT/plan[role]) for role in ('student', 'teacher')}
+-    if (bank['identity']['checkpoint_content_id'] != model_ids['teacher']
+-            or bank['identity']['step'] != 0 or bank['method']['direction'] != 'S-T'
+-            or bank['method']['granularity'] != 'global' or list(bank['method']['layers']) != [s['layer_id']]):
+-        raise ValueError('Teacher global bank layer, checkpoint or direction does not match training')
+-    if plan.get('data_policy')=='all_train':
+-        identity=bank['identity']
+-        if (identity.get('data_policy')!='all_train'
+-                or identity.get('question_source_sha256')!=plan['question_source_sha256']
+-                or identity.get('training_ids_sha256')!=plan['training_ids_sha256']):
+-            raise ValueError('Teacher SV bank must come from the same complete training question pool')
++    if plan.get('baseline_method') == 'sft_rt':
++        if model_ids['student'] != plan['student_initialization']['export_content_id']:
++            raise ValueError('SFT initialization export identity changed')
+     if plan['training_loss']['loss_type'] == 'loss_b':
+         reference = ROOT/plan['training_loss']['reference_model']
+         model_ids['reference'] = checkpoint_content_id(reference)
++        model_ids['student_anchor'] = model_ids['student']
+         def family(path):
+             cfg=read_json(path/'config.json');cfg=cfg.get('text_config',cfg)
+             return cfg['model_type'].replace('_moe','')
+         if family(reference) != family(ROOT/plan['teacher']):
+             raise ValueError('Ref must belong to the teacher release family')
+     from rt_core.stage_spec import codec_key
+-    return {'model_content_ids': model_ids, 'vec_file_sha256': file_sha256(path),
++    return {'model_content_ids': model_ids, 'vec_file_sha256': None,
+             'codecs':{role:codec_key(codec) for role,codec in codecs_for_plan(plan).items()}}
+ 
+ 
+--- a/src/rt_core/engine/train_entry.py
++++ b/src/rt_core/engine/train_entry.py
+@@ -1,6 +1,7 @@
+ ""
+ import argparse
+ from dataclasses import replace
++import fcntl
+ import hashlib
+ import json
+ import os
+@@ -236,8 +237,39 @@
+     if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
+             or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
+             or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
+-            or plan['training_loss']['loss_type']!='loss_a'):
++            or plan['training_loss']['loss_type'] not in ('loss_a', 'loss_b', 'loss_c')
++            or plan.get('ref_cal_enabled') is not False or s['alpha'] != 0 or s['vec_file'] is not None):
+         raise ValueError('Fresh formal start requires the authorized 1024-question pool, at most 64 steps and batch32 x4 RT recipe')
++
++
++def completed_baseline(plan):
++    from rt_core.engine.ckpt_retain import recover_checkpoint
++    root = ROOT / plan['output']
++    step = plan['settings']['total_steps']
++    checkpoints = root / 'checkpoints'
++    pointer = checkpoints / 'latest.json'
++    frozen = root / 'meta/spec.json'
++    if frozen.exists() and read_json(frozen) != plan:
++        raise ValueError('Use a new training run name; prepared plan is immutable')
++    if not pointer.is_file() or read_json(pointer)['step'] != step:
++        return False
++    if not frozen.is_file():
++        raise ValueError('Final baseline checkpoint has no frozen plan')
++    if plan.get('p0_training', {}).get('defer_evaluation'):
++        return recover_checkpoint(checkpoints, plan) == checkpoints / f'global_step_{step}'
++    evaluation = root / f'eval/stat/s_{step}.json'
++    if not evaluation.is_file():
++        return False
++    scores = read_json(evaluation)
++    for benchmark in plan['evaluation']['counts']:
++        accuracy = scores.get(f'eval/{benchmark}/acc')
++        if type(accuracy) not in (int, float) or not 0 <= accuracy <= 1:
++            return False
++    if plan.get('evaluation_response_format'):
++        from rt_core.eval_records import responses_complete
++        if not responses_complete(root, step):
++            return False
++    return recover_checkpoint(checkpoints, plan) == checkpoints / f'global_step_{step}'
+ 
+ 
+ def check_flash_attention_runtime():
+@@ -316,7 +348,8 @@
+     parser.add_argument('--run-name');parser.add_argument('--layer-id',type=int,default=29)
+     parser.add_argument('--out-root',help="")
+     parser.add_argument('--operator',choices=['op_a','op_b'],default='op_a')
+-    parser.add_argument('--alpha',type=float,default=.1);parser.add_argument('--vec-file')
++    parser.add_argument('--alpha',type=float,default=0.);parser.add_argument('--vec-file')
++    parser.add_argument('--sft-checkpoint', help="")
+     from rt_core.gen_policy import DEFAULT_MAX_GENERATION_LENGTH,DEFAULT_STUDENT_PRESENCE_PENALTY
+     parser.add_argument('--presence-penalty',type=float,default=DEFAULT_STUDENT_PRESENCE_PENALTY,help="")
+     parser.add_argument('--anchor-coef',type=float,default=.5)
+@@ -333,6 +366,12 @@
+     parser.add_argument('--diag-metrics',action='store_true')
+     parser.add_argument('--resume-from')
+     parser.add_argument('--learning-rate', type=float, default=VerlSettings.learning_rate)
++    parser.add_argument('--lr-scheduler', choices=['constant','cosine'], default='constant',
++                        help="")
++    parser.add_argument('--min-lr-ratio', type=float, default=None,
++                        help="")
++    parser.add_argument('--mask-tail-rep', action='store_true',
++                        help="")
+     parser.add_argument('--max-response-length', type=int, default=VerlSettings.max_response_length)
+     parser.add_argument('--evaluation-max-response-length', type=int, default=DEFAULT_MAX_GENERATION_LENGTH,
+                         help="")
+@@ -396,7 +435,8 @@
+         actor_activation_offload=not args.no_actor_activation_offload,
+         keep_teacher_resident=args.keep_teacher_resident,
+         split_a100_rollout=args.split_a100_rollout,
+-        learning_rate=args.learning_rate, max_response_length=args.max_response_length,
++        learning_rate=args.learning_rate, lr_scheduler=args.lr_scheduler, min_lr_ratio=args.min_lr_ratio,
++        mask_tail_rep=bool(args.mask_tail_rep), max_response_length=args.max_response_length,
+         score_max_model_len=args.score_max_model_len,
+         evaluation_max_response_length=args.evaluation_max_response_length,
+         train_batch_size=args.batch_size if args.batch_size is not None else (len(students) if args.acceptance_run else 32),
+@@ -424,18 +464,40 @@
+         validate_formal_plan(plan)
+         print(json.dumps({'plan':plan,'verl_overrides':verl_overrides(plan)},ensure_ascii=False,indent=2))
+         return
++    student_ready = True
++    if args.sft_checkpoint:
++        from rt_core.model_export import bind_sft_student
++        student_ready = bind_sft_student(
++            plan, args.sft_checkpoint, materialize=args.prepare or args.run or args.acceptance_run,
++        )
+     from rt_core.engine.score_prep import validate_assets
+-    plan['assets']=validate_assets(plan)
++    if student_ready:
++        plan['assets']=validate_assets(plan)
+     if args.resume_from:
++        if not student_ready:
++            raise ValueError('Prepare the SFT initialization export before checking an RT resume')
+         from rt_core.engine.resume_io import bind_resume_source
+         bind_resume_source(plan,ROOT/args.resume_from)
+     plan['binding']=digest({k:v for k,v in plan.items() if k!='binding'})
++    if not args.acceptance_run and not args.acceptance_receipt:
++        validate_formal_plan(plan)
+     config=compose_verl(plan)
+     print(json.dumps({'plan':plan,'verl_overrides':verl_overrides(plan)},ensure_ascii=False,indent=2),flush=True)
+     if not (args.prepare or args.run or args.acceptance_run):return
+-    if args.run:
+-        if args.acceptance_receipt:validate_receipt(plan,args.acceptance_receipt)
+-        else:validate_formal_plan(plan)
++    metadata = ROOT / plan['output'] / 'metadata'
++    metadata.mkdir(parents=True, exist_ok=True)
++    with (metadata / 'baseline_launch.lock').open('a') as lock:
++
++        fcntl.flock(lock, fcntl.LOCK_EX)
++        launch_or_prepare(args, plan, settings)
++
++
++def launch_or_prepare(args, plan, settings):
++    if args.run and args.acceptance_receipt:
++        validate_receipt(plan,args.acceptance_receipt)
++    if args.run and completed_baseline(plan):
++        print(f"Baseline already complete: {plan['settings']['run_name']}", flush=True)
++        return
+     if args.acceptance_run:validate_acceptance_plan(plan)
+     if args.acceptance_run or args.run:
+         from rt_core.engine.disk_quota import require_training_space
+--- a/src/rt_core/engine/plan_builder.py
++++ b/src/rt_core/engine/plan_builder.py
+@@ -61,9 +61,12 @@
+     max_response_length: int = DEFAULT_MAX_GENERATION_LENGTH
+     score_max_model_len: int = 24576
+     layer_id: int = 29
+-    alpha: float = 0.1
++    alpha: float = 0.0
+     operator: str = 'op_a'
+-    vec_file: str = DEFAULT_BANK
++    vec_file: str | None = None
++    lr_scheduler: str = 'constant'
++    min_lr_ratio: float | None = None
++    mask_tail_rep: bool = False
+     teacher_memory: float = 0.75
+     reference_memory: float = 0.06
+     anchor_memory: float = 0.18
+@@ -130,6 +133,11 @@
+             raise ValueError('Evaluation response length must be a positive integer')
+         if not 0 <= self.layer_id < 40:raise ValueError('Invalid teacher block')
+         validate_operator(self.operator, self.alpha)
++        if self.lr_scheduler not in ('constant', 'cosine'):
++            raise ValueError('lr_scheduler must be constant or cosine')
++        if self.min_lr_ratio is not None:
++            if self.lr_scheduler != 'cosine' or not 0.0 <= float(self.min_lr_ratio) <= 1.0:
++                raise ValueError('min_lr_ratio requires cosine lr_scheduler and a value in [0, 1]')
+         if not 0 < self.learning_rate < 1:raise ValueError('Invalid learning rate')
+         if self.score_max_model_len <= 1024 + self.max_response_length:
+             raise ValueError('Leave room for teacher retokenization and one completion token')
+@@ -188,6 +196,11 @@
+         deployment.pop('keep_teacher_resident')
+     if not settings.split_a100_rollout:
+         deployment.pop('split_a100_rollout')
++    if settings.lr_scheduler == 'constant':
++        deployment.pop('lr_scheduler')
++        deployment.pop('min_lr_ratio')
++    if not settings.mask_tail_rep:
++        deployment.pop('mask_tail_rep')
+     if settings.gpu_profile is None:
+         deployment.pop('gpu_profile')
+     else:
+@@ -208,8 +221,10 @@
+             'tokenizer_paths': experiment['tokenizer_paths'], 'seed': 42, 'input_sha256': hashes,
+             'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
+             'training_ids_sha256':digest(ids),'question_source_sha256':hashes[str(questions.relative_to(ROOT))],
+-            'automatic_evaluation': settings.monitor_evaluation, 'cal_role': 'teacher', 'direction': 'S-T',
+-            'granularity': 'global', 'gate': 'all', 'strength_policy': 'fixed',
++            'automatic_evaluation': settings.monitor_evaluation,
++            'baseline_method': {'loss_a': 'vanilla', 'loss_b': 'compassrt', 'loss_c': 'cce_rt'}[loss.loss_type],
++            'ref_cal_enabled': False, 'cal_role': None, 'direction': None,
++            'granularity': None, 'gate': None, 'strength_policy': 'disabled',
+             'act_gen_cal': False, 'act_train_cal': False,
+             'request_seed_policy': SEED_POLICY,
+             'student_logprob_source': STUDENT_LOGPROB_SOURCE,
+@@ -428,6 +443,11 @@
+         overrides['actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling'] = False
+     if s.get('actor_activation_offload') is False:
+         overrides['actor_rollout_ref.model.enable_activation_offload'] = False
++    if s.get('lr_scheduler', 'constant') == 'cosine':
++        overrides['actor_rollout_ref.actor.optim.lr_scheduler_type'] = 'cosine'
++        overrides['actor_rollout_ref.actor.optim.total_training_steps'] = s['total_steps']
++        if s.get('min_lr_ratio') is not None:
++            overrides['actor_rollout_ref.actor.optim.min_lr_ratio'] = float(s['min_lr_ratio'])
+     if s['monitor_evaluation'] and plan.get('automatic_evaluation', True):
+         if response_width > training_length:
+ 
+--- a/src/rt_core/engine/train_loop.py
++++ b/src/rt_core/engine/train_loop.py
+@@ -97,6 +97,33 @@
+                     masks, counts = training_masks(batch, rows, scored, self.scorer.codecs['student'],
+                                                     self.p0_gold, protocol['alignment'])
+                 event(self.log_folder, 'ev_roll_chk', step=self.global_steps, **counts)
++            elif self.job_plan['settings'].get('mask_tail_rep'):
++                import torch
++                from rt_core.gen_policy import REPETITION_DETECTION
++                masks = torch.ones_like(batch.batch['response_mask'], dtype=torch.bool)
++                eos_set = set(self.scorer.codecs['student'].eos)
++                repeats = REPETITION_DETECTION['min_count']
++                min_w, max_w_cfg = REPETITION_DETECTION['min_pattern_size'], REPETITION_DETECTION['max_pattern_size']
++                m_trajs = fm_trajs = tot_toks = m_toks = 0
++                for idx_m, r_m in enumerate(rows):
++                    toks = r_m['token_ids']; n_m = len(toks); tot_toks += n_m
++                    stop_id = r_m.get('sampled_stop_id')
++                    if n_m == 0 or (stop_id is not None and stop_id == toks[-1] and stop_id in eos_set):
++                        continue
++                    mw = next((w for w in range(min_w, min(max_w_cfg, n_m // repeats) + 1)
++                               if toks[-w * repeats:] == toks[-w:] * repeats), None)
++                    if mw is None:
++                        continue
++                    keep = n_m - mw * repeats
++                    while keep > 0 and toks[keep - 1] == toks[keep - 1 + mw]:
++                        keep -= 1
++                    if keep < n_m:
++                        masks[idx_m, keep:n_m] = False
++                        m_trajs += 1; fm_trajs += int(keep == 0); m_toks += (n_m - keep)
++                event(self.log_folder, 'ev_tail_mask', step=self.global_steps,
++                      trajectories=len(rows), masked_trajectories=m_trajs, fully_masked_trajectories=fm_trajs,
++                      total_tokens=tot_toks, masked_tokens=m_toks,
++                      masked_token_fraction=round(m_toks / tot_toks, 6) if tot_toks else 0.0)
+             attach_advantages(batch,scored,TrainingLossConfig(**self.job_plan['training_loss']), training_masks=masks)
+             self.handover.require_student()
+             with phase(self.log_folder,'student_update',step=self.global_steps,
+@@ -119,7 +146,8 @@
+             if self.job_plan.get('run_purpose')=='formal_training' and self.global_steps==self.job_plan.get('resume_source',{}).get('step',0)+1:
+                 atomic_json(ROOT/self.job_plan['output']/'meta/accept_rt.json',{
+                     'status':'passed','plan_binding':self.job_plan['binding'],'actual_step':self.global_steps,
+-                    'trajectories':trajectories,'loss_type':'loss_a','resource_mode':self.job_plan['resource_mode'],
++                    'trajectories':trajectories,'loss_type':self.job_plan['training_loss']['loss_type'],
++                    'scoring_roles':self.scorer.roles,'ref_cal_enabled':False,'resource_mode':self.job_plan['resource_mode'],
+                     'student_logprob_source':STUDENT_LOGPROB_SOURCE,
+                     'validation_scope':'full-batch generation, scoring, handover and finite optimizer update',
+                     'numeric_equivalence':'not_claimed; rollout/actor discrepancy logged per step'})

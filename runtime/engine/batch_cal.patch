@@ -1,0 +1,1484 @@
+--- a/src/rt_core/engine/loss_fn.py
++++ b/src/rt_core/engine/loss_fn.py
+@@ -123,7 +123,10 @@
+ 
+ 
+ def distillation_loss(plan: Mapping, student_logps, teacher_logps, *, settings=None,
+-                      reference_logps=None, student_anchor_logps=None, contrastive_logps=None, response_mask=None):
++                      reference_logps=None, student_anchor_logps=None, contrastive_logps=None,
++                      steered_teacher_logps=None, raw_teacher_logps=None, steered_student_logps=None,
++                      style_mask=None, cal_g1_val=0.0, cal_g2_val=0.0, cal_ef_val=2.0,
++                      cal_anc_val=0.0, response_mask=None):
+     ""
+ 
+ 
+@@ -168,10 +171,65 @@
+     teacher_mean = _span_means(plan, teacher_logps, 'teacher', template.clone())
+     displacement = template.clone()
+     if settings.loss_type == 'loss_a':
+-        if reference_logps is not None or student_anchor_logps is not None or contrastive_logps is not None:
++        use_style_anchor = float(cal_anc_val or 0.0) > 0.0
++        if (reference_logps is not None or contrastive_logps is not None
++                or (student_anchor_logps is not None and steered_student_logps is None and not use_style_anchor)):
+             raise ValueError('Traditional RT requires no Ref, anchor, or contrastive scores')
+         student_mean = _span_means(plan, student, 'student', template.clone())
++        if steered_student_logps is not None:
++            if student_anchor_logps is None:
++                raise ValueError('Steered student baseline requires unsteered student_anchor_logps')
++            anchor_raw = _native_logps(student_anchor_logps, n, 'student_anchor').detach().to(device=device, dtype=dtype)
++            anchor_steered = _native_logps(steered_student_logps, n, 'steered_student').detach().to(device=device, dtype=dtype)
++            _valid_logps(anchor_raw[mask], 'student_anchor')
++            _valid_logps(anchor_steered[mask], 'steered_student')
++            anchor_raw_mean = _span_means(plan, anchor_raw, 'student', template.clone())
++            anchor_steered_mean = _span_means(plan, anchor_steered, 'student', template.clone())
++            student_mean = student_mean + (anchor_steered_mean - anchor_raw_mean)
+         teacher_signal = teacher_mean - student_mean
++        if steered_teacher_logps is not None and float(cal_g1_val) > 0.0:
++            if style_mask is None:
++                raise ValueError('Zero-leak SV style offloading requires style_mask')
++            steered_teacher_logps = _native_logps(steered_teacher_logps, len(plan['native_response_ids']['teacher']), 'steered_teacher')
++            steered_mean = _span_means(plan, steered_teacher_logps, 'teacher', template.clone())
++            smask = mask & torch.as_tensor(style_mask, dtype=torch.bool, device=device)
++            if smask.any():
++                dsv = (steered_mean - teacher_mean)[smask]
++                a0 = teacher_signal[smask]
++                sgn = torch.sign(a0)
++                relief = torch.clamp(-sgn * dsv, min=0.0)
++                teacher_signal = teacher_signal.clone()
++                teacher_signal[smask] = sgn * torch.clamp(a0.abs() - float(cal_g1_val) * relief, min=0.0)
++        if raw_teacher_logps is not None and float(cal_g2_val) > 0.0:
++            if style_mask is None:
++                raise ValueError('KV-steered SV-tangent calibration requires style_mask')
++            raw_t_lp = _native_logps(raw_teacher_logps, len(plan['native_response_ids']['teacher']), 'raw_teacher')
++            raw_teacher_mean = _span_means(plan, raw_t_lp, 'teacher', template.clone())
++            smask = mask & torch.as_tensor(style_mask, dtype=torch.bool, device=device)
++            if smask.any():
++                a_steered = teacher_signal[smask]
++                a_raw = (raw_teacher_mean - student_mean)[smask]
++                dsv = a_steered - a_raw
++                sgn_raw = torch.sign(a_raw)
++                relief = -sgn_raw * dsv
++                severe_err = a_steered < -float(cal_ef_val)
++                aligned_relief = relief > 0.0
++                extrapolated = sgn_raw * torch.clamp(
++                    a_raw.abs() - (1.0 + float(cal_g2_val)) * torch.clamp(relief, min=0.0), min=0.0
++                )
++                teacher_signal = teacher_signal.clone()
++                teacher_signal[smask] = torch.where(
++                    severe_err, a_steered, torch.where(aligned_relief, extrapolated, a_raw)
++                )
++        if use_style_anchor:
++            if student_anchor_logps is None or style_mask is None:
++                raise ValueError('Style-gated student initialization anchor requires student_anchor_logps and style_mask')
++            anchor_s0 = _native_logps(student_anchor_logps, n, 'student_anchor').detach().to(device=device, dtype=dtype)
++            _valid_logps(anchor_s0[mask], 'student_anchor')
++            smask = mask & torch.as_tensor(style_mask, dtype=torch.bool, device=device)
++            if smask.any():
++                displacement[smask] = student.detach()[smask] - anchor_s0[smask]
++                teacher_signal = teacher_signal - float(cal_anc_val) * displacement
+         advantage = teacher_signal
+     elif settings.loss_type == 'loss_c':
+         if contrastive_logps is None or reference_logps is not None or student_anchor_logps is not None:
+--- a/src/rt_core/engine/diag_monitor.py
++++ b/src/rt_core/engine/diag_monitor.py
+@@ -8,7 +8,7 @@
+ 
+ import torch
+ 
+-from rt_core.span_align import aligned_metrics
++from rt_core.span_align import aligned_metrics, align_response
+ from rt_core.prefix_map import METRIC_VERSION,RULE_VERSION,P_DEFINITION
+ from rt_core.core_io import ROOT,atomic_json
+ from rt_core.pos_masks import validate_native_score
+@@ -61,6 +61,12 @@
+ 
+ def row_statistics(row,alignment,student,teacher,codecs):
+     alignment, teacher = _text_overlap_inputs(alignment, teacher)
++    if 'reference' in alignment['native_response_ids']:
++        pair = align_response(row['token_ids'], codecs['student'], {'teacher': codecs['teacher']},
++                              invalid_utf8='mask')
++        if pair['native_response_ids']['teacher'] != alignment['native_response_ids']['teacher']:
++            raise ValueError('Teacher prefix differs between overlap and RefAlign scoring')
++        alignment = pair
+     validate_native_score(student,len(row['token_ids']),codecs['student'].support_size)
+     result=aligned_metrics(alignment,student,teacher,codecs['student'],codecs['teacher'])
+     valid=torch.isfinite(result['overlap']) & torch.isfinite(result['P_overlap'])
+@@ -137,7 +143,7 @@
+         target=(ROOT/self.plan['output']/'diag/latest.json' if minimal(self.plan) and keep_model_history(self.plan)
+                 else folder/'summary.json')
+         atomic_json(target,{'step':step,'student_policy_step':step-1,
+-            'measurement':'same_rollout_pre_update','teacher':'ref_mode_c',
++            'measurement':'same_rollout_pre_update','teacher':'actual_S-T_dynamic_steered_teacher',
+             'metric_version':METRIC_VERSION,'matching_rule_version':RULE_VERSION,
+             'P_overlap_definition':P_DEFINITION,'normalization':'original_probabilities_no_top16_renormalization',
+             'entropy_definition':'Top16 conditional entropy in nats, valid native student positions; not full-vocabulary entropy',
+--- a/src/rt_core/engine/sample_seeds.py
++++ b/src/rt_core/engine/sample_seeds.py
+@@ -32,6 +32,15 @@
+ class SeededRolloutManager:
+     def __init__(self,manager,plan,*,prepare_generation=None):
+         self.manager=manager;self.plan=plan;self.prepare_generation=prepare_generation
++        self._probe_items = None
++        self._probe_codec = None
++        if probe := plan.get('cal_aux'):
++            from transformers import AutoTokenizer
++            from rt_core.span_align import ByteLevelCodec
++            from rt_core.engine.batch_cal import load_aux_items
++            self._probe_items, _ = load_aux_items(probe['probe_set'], expected_sha256=probe['probe_set_sha256'])
++            tok = AutoTokenizer.from_pretrained(ROOT / plan['tokenizer_paths']['student'], local_files_only=True)
++            self._probe_codec = ByteLevelCodec(tok)
+ 
+     def __getattr__(self,key):return getattr(self.manager,key)
+ 
+@@ -79,7 +88,26 @@
+         atomic_json(path,record)
+         if self.prepare_generation is not None:
+             self.prepare_generation()
+-        result=self.manager.generate_sequences(batch)
++        if not validate and self._probe_items is not None:
++            from rt_core.engine.batch_cal import build_aux_batch, score_aux_outputs
++            train_count = len(batch)
++            probe_batch = build_aux_batch(
++                batch, self._probe_items, step=step, base_seed=self.plan['seed'],
++                presence_penalty_val=penalty, max_new_tokens=max_new_tokens,
++                split_group=bool(s.get('split_a100_rollout')),
++            )
++            fused = type(batch).concat([batch, probe_batch])
++            fused_result = self.manager.generate_sequences(fused)
++            result = fused_result.slice(0, train_count)
++            probe_result = fused_result.slice(train_count, len(fused_result))
++            graded = score_aux_outputs(
++                self._probe_items, probe_result, self._probe_codec.tokenizer, self._probe_codec.eos,
++            )
++            probe_out = root / f'meta/aux_roll/step_{step:06d}.json'
++            atomic_json(probe_out, {'step': step, 'plan_binding': self.plan['binding'], **graded})
++            event(root / 'logs', 'ev_aux_roll', step=step, **graded['stats'])
++        else:
++            result=self.manager.generate_sequences(batch)
+         if routes is not None:
+             actual_routes = result.non_tensor_batch.get(ROLLOUT_GROUP_FIELD)
+             if actual_routes is None or not np.array_equal(actual_routes, routes):
+--- a/src/rt_core/engine/score_client.py
++++ b/src/rt_core/engine/score_client.py
+@@ -25,7 +25,7 @@
+     def __init__(self,plan):
+         self.plan=plan;self.folder=ROOT/plan['output']/'scorer'
+         self.codecs=codecs_for_plan(plan);self.process=None;self.log=None;self.lock=None
+-        self.roles=['teacher']+(['reference','student_anchor'] if plan['training_loss']['loss_type']=='loss_b' else [])
++        self.roles=['teacher']+(['reference','student_anchor'] if plan['training_loss']['loss_type']=='loss_b' else ['student_anchor'] if (plan.get('cal_local') or plan.get('cal_anc_meta')) else [])
+         self.idle_states={role:frozen_idle_state(plan,role) for role in self.roles}
+         self.states={role:'unknown' for role in self.roles};self.shared_phase=False;self.start_ticks=None
+         self.pending_request=None
+@@ -126,7 +126,25 @@
+         if minimal(self.plan) and self.pending_request is not None and self.pending_request['request_id']!=key:
+             raise RuntimeError('Previous scoring batch has not completed its update')
+         self.pending_request={'request_id':key,'payload_sha256':manifest['payload']['sha256']}
+-        output=[{'alignment':r['alignment']} for r in request['rows']]
++        zlg=float(self.plan['settings'].get('cal_g1') or 0.0)
++        tgg=float(self.plan['settings'].get('cal_g2') or 0.0)
++        tef=float(self.plan['settings'].get('cal_ef') or 2.0)
++        sac=float(self.plan['settings'].get('cal_anc') or 0.0)
++        output=[]
++        for r in request['rows']:
++            item={'alignment':r['alignment']}
++            if (zlg>0.0 or tgg>0.0 or sac>0.0) and 'style_mask_hex' in r.get('source',{}):
++                import numpy as np
++                n_st=len(r['alignment']['source_token_ids'])
++                raw_sm=bytes.fromhex(r['source']['style_mask_hex'])
++                if len(raw_sm)!=(n_st+7)//8:raise ValueError('Packed style_mask byte length mismatch')
++                item['style_mask']=[bool(x) for x in np.unpackbits(np.frombuffer(raw_sm,dtype=np.uint8))[:n_st].tolist()] if n_st else []
++                if zlg>0.0:item['cal_g1_val']=zlg
++                if tgg>0.0:
++                    item['cal_g2_val']=tgg
++                    item['cal_ef_val']=tef
++                if sac>0.0:item['cal_anc_val']=sac
++            output.append(item)
+         for role in self.roles:
+             folder=batch_root(self.folder,self.plan)/'cache'/role/key
+             if not (folder/'complete.json').exists():
+@@ -153,6 +171,24 @@
+                 c_values=torch.load(folder/'contrastive_logps.pt',map_location='cpu',weights_only=True)
+                 if len(c_values)!=len(output):raise ValueError('Self-contrastive reply row count changed')
+                 for row,value in zip(output,c_values):row['contrastive_logps']=value
++            if role=='teacher' and zlg>0.0:
++                if receipt.get('steered_sha256')!=file_sha256(folder/'steered_logps.pt'):
++                    raise ValueError('Zero-leak steered-teacher logprobs identity changed')
++                s_values=torch.load(folder/'steered_logps.pt',map_location='cpu',weights_only=True)
++                if len(s_values)!=len(output):raise ValueError('Zero-leak steered-teacher reply row count changed')
++                for row,value in zip(output,s_values):row['steered_teacher_logps']=value
++            if role=='teacher' and tgg>0.0:
++                if receipt.get('raw_teacher_sha256')!=file_sha256(folder/'raw_teacher_logps.pt'):
++                    raise ValueError('SV-tangent raw-teacher logprobs identity changed')
++                r_values=torch.load(folder/'raw_teacher_logps.pt',map_location='cpu',weights_only=True)
++                if len(r_values)!=len(output):raise ValueError('SV-tangent raw-teacher reply row count changed')
++                for row,value in zip(output,r_values):row['raw_teacher_logps']=value
++            if role=='student_anchor' and self.plan.get('cal_local'):
++                if receipt.get('steered_student_sha256')!=file_sha256(folder/'steered_logps.pt'):
++                    raise ValueError('Steered student_anchor logprobs identity changed')
++                sa_values=torch.load(folder/'steered_logps.pt',map_location='cpu',weights_only=True)
++                if len(sa_values)!=len(output):raise ValueError('Steered student_anchor reply row count changed')
++                for row,value in zip(output,sa_values):row['steered_student_logps']=value
+             if role=='teacher' and self.plan['settings'].get('enable_diag'):
+                 from rt_core.engine.diag_monitor import load_top16
+                 proof=read_json(folder/'top16.complete.json')
+--- a/src/rt_core/engine/score_srv.py
++++ b/src/rt_core/engine/score_srv.py
+@@ -12,7 +12,7 @@
+ 
+ from rt_core.core_io import ROOT,atomic_json,atomic_torch,digest,read_json
+ from rt_core.vec_store import file_sha256
+-from rt_core.engine.event_log import phase
++from rt_core.engine.event_log import event,phase
+ from rt_core.engine.score_req import SCHEMA as REQUEST_SCHEMA,read_native_request
+ from rt_core.engine.ckpt_retain import batch_root
+ from rt_core.engine.run_paths import training_path
+@@ -44,8 +44,16 @@
+ def run_role(plan,folder,role):
+     from transformers import AutoTokenizer
+     from rt_core.span_align import ByteLevelCodec
+-    from rt_core.score_backend import fixed_prefix_scores,build_spec
+-    from rt_core.score_batch import candidate_vectors
++    from rt_core.score_backend import fixed_prefix_scores,build_multi_spec,build_spec
++    from rt_core.engine.batch_cal import (
++        build_span_mask, build_tail_mask, collect_pair_states,
++        collect_aux_states_multi, collect_aux_states_dual, compute_batch_state,
++        compute_aux_state_multi, select_reference_vectors, generate_references, group_rollouts,
++        is_seq_aux_pools, load_segment_vectors, load_reference_vectors,
++        load_proj_axes_multi, load_aux_ref_pools_multi, load_ref_records,
++        load_local_vec, separate_segment_vectors,
++        compute_item_states, reference_text,
++    )
+     from rt_core.engine.score_prep import validate_assets
+     from rt_core.engine.idle_engine import create_sleep_engine,FrozenEngineResidency
+     assets=validate_assets(plan)
+@@ -59,18 +67,65 @@
+     teacher_tp1 = role == 'teacher' and scorer_tp(s, role) == 1
+     logs=ROOT/plan['output']/'logs'
+     startup_seconds=scorer_startup_seconds(plan,role)
++    teacher_multi_vec = role == 'teacher' and (
++        str(s.get('cal_var', 'v1_01')).startswith('v2_')
++        or bool(s.get('cal_layer_ws'))
++        or bool(s.get('cal_seg_bank'))
++        or bool(s.get('cal_t_pool'))
++    )
+     with phase(logs,f'{role}_model_initialization',timeout_seconds=startup_seconds):
+         engine=create_sleep_engine(ROOT/path,codec.support_size,max_model_len=s['score_max_model_len'],
+             tensor_parallel_size=scorer_tp(s, role), memory=memory, batch_invariant=role=='student_anchor',
+-            enforce_eager=teacher_tp1, disable_autotune=teacher_tp1, startup_seconds=startup_seconds)
++            multi_vector=teacher_multi_vec, enforce_eager=teacher_tp1, disable_autotune=teacher_tp1,
++            startup_seconds=startup_seconds)
+     residency=FrozenEngineResidency(engine,idle_state=frozen_idle_state(plan,role))
+-    vectors=None
+-    if role=='teacher':
+-        bank=torch.load(ROOT/s['vec_file'],map_location='cpu',weights_only=True)
+-        condition={'direction':'S-T','granularity':'global','operator':s['operator'],
+-                   'alpha':s['alpha'],'layers':[s['layer_id']]}
+-        if s['operator']=='op_b':condition['additive_scaling']='raw_mean_difference_v1'
+-        vectors,_=candidate_vectors(bank,{'id':'global'},condition)
++    if role == 'teacher':
++        config = read_json(ROOT / path / 'config.json')
++        hidden_size = config.get('text_config', config)['hidden_size']
++        student_tokenizer = AutoTokenizer.from_pretrained(ROOT / plan['tokenizer_paths']['student'],
++                                                         local_files_only=True)
++        reference_rows = None
++        probe_teacher_pools = None
++        probe_term_teacher_pools = None
++        probe_orth_axes = None
++        aux_seg_bank = None
++        frozen_cf_bank = None
++        ema_directions = {}
++        ema_term_directions = {}
++        inbatch_teacher_mean_cache = {}
++        inbatch_teacher_passing_qids = None
++        last_inbatch_direction = None
++        probe_layers = [s['layer_id']]
++        if cf_meta := plan.get('cal_bank'):
++            probe_layers = list(cf_meta.get('layers') or [s['layer_id']])
++            frozen_cf_bank, _ = load_reference_vectors(
++                cf_meta['path'], layers=probe_layers, expected_sha256=cf_meta['sha256'],
++            )
++        elif probe := plan.get('cal_aux'):
++            probe_layers = list(probe.get('layers') or [s['layer_id']])
++            probe_teacher_pools, _ = load_aux_ref_pools_multi(
++                probe['teacher_pools'], layers=probe_layers, expected_sha256=probe['teacher_pools_sha256'],
++            )
++            if probe.get('cal_axes_val'):
++                probe_orth_axes, _ = load_proj_axes_multi(
++                    probe['cal_axes_val'], layers=probe_layers, expected_sha256=probe['cal_axes_val_sha256'],
++                )
++            if probe.get('cal_seg_bank_val'):
++                aux_seg_bank, _ = load_segment_vectors(
++                    probe['cal_seg_bank_val'], layers=probe_layers, expected_sha256=probe['seg_bank_sha256'],
++                )
++            if probe.get('term_teacher_pools'):
++                probe_term_teacher_pools, _ = load_aux_ref_pools_multi(
++                    probe['term_teacher_pools'], layers=probe_layers, expected_sha256=probe['term_teacher_pools_sha256'],
++                )
++        elif reference := plan.get('cal_ref_records'):
++            reference_rows, _, _ = load_ref_records(reference['path'], expected_sha256=reference['sha256'])
++            inbatch_teacher_passing_qids = reference.get('teacher_passing_qids')
++    student_sv_vectors = None
++    if role == 'student_anchor' and (sv_stu := plan.get('cal_local')):
++        student_sv_vectors, _ = load_local_vec(
++            sv_stu['path'], layer=sv_stu['layer'], operator=s['operator'],
++            alpha=sv_stu['alpha'], expected_sha256=sv_stu['sha256'])
+     with phase(logs,f'{role}_initial_sleep',idle_state=residency.idle_state):residency.sleep()
+     atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':residency.state,'pid':os.getpid(),'plan_binding':plan['binding']})
+     previous=None;pending=None
+@@ -99,12 +154,281 @@
+                 if any(len(r['prompt_token_ids'])+len(r['token_ids'])+1>s['score_max_model_len'] for r in rows):
+                     raise ValueError('Native scoring context exceeded; never truncate a student trajectory silently')
+                 usable=[i for i,r in enumerate(rows) if r['token_ids']];active=[rows[i] for i in usable]
+-                specs=[build_spec(r,[True]*len(r['token_ids']),vectors,operator=s['operator'],alpha=s['alpha'])
+-                       if role=='teacher' else False for r in active]
++                vectors = {}
++                vectors_by_qid = {}
++                term_vectors = {}
++                bicomp_second = None
++                sv_specs = None
++                raw_tangent_specs = None
++                ht_steer_specs = None
++                sa_sv_specs = None
++                if role == 'teacher' and float(s.get('alpha') or 0.0) > 0.0:
++                    if frozen_cf_bank is not None:
++                        step = int(rows[0]['cal_step_idx'])
++                        vectors, bicomp_second, summary = select_reference_vectors(
++                            frozen_cf_bank, variant=s.get('cal_var', 'v1_01'),
++                            operator=s['operator'], alpha=s['alpha'], cal_w2_val=s.get('cal_w2'),
++                        )
++                        event(logs, 'ev_cal_vec', request_id=pending, step=step, **summary)
++                    elif probe := plan.get('cal_aux'):
++                        step = int(rows[0]['cal_step_idx'])
++                        probe_data = read_json(ROOT / plan['output'] / f'meta/aux_roll/step_{step:06d}.json')
++                        probe_records = probe_data['passing'] or probe_data['fallback_eos']
++                        with phase(logs, 'ph_cal_read', step=step,
++                                   probe_passing=len(probe_data['passing']), probe_used=len(probe_records)):
++                            if probe_term_teacher_pools is not None:
++                                student_means, student_term_means = collect_aux_states_dual(
++                                    engine, codec.tokenizer, probe_records, layers=probe_layers,
++                                    hidden_size=hidden_size, max_context_len=s['cal_max_ctx'],
++                                    prefix_tokens=probe.get('prefix_tokens'),
++                                    closing_tokens=int(probe.get('term_closing_tokens', 48)),
++                                    eos_ids=codec.eos,
++                                )
++                                matched_teacher_pools = probe_teacher_pools
++                            else:
++                                student_term_means = None
++                                student_means, matched_teacher_pools = collect_aux_states_multi(
++                                    engine, codec.tokenizer, probe_records, layers=probe_layers,
++                                    hidden_size=hidden_size, max_context_len=s['cal_max_ctx'],
++                                    prefix_tokens=probe.get('prefix_tokens'),
++                                    teacher_pools_by_layer=probe_teacher_pools,
++                                    return_teacher_means=True,
++                                )
++                        vectors, ema_directions, summary = compute_aux_state_multi(
++                            student_means, matched_teacher_pools, layers=probe_layers,
++                            operator=s['operator'], alpha=s['alpha'],
++                            prev_directions=ema_directions, ema_beta=probe['ema_beta'],
++                            orth_axes_by_layer=probe_orth_axes,
++                        )
++                        if probe_term_teacher_pools is not None and student_term_means is not None:
++                            term_op = str(probe.get('term_operator', 'op_a'))
++                            term_vectors, ema_term_directions, term_summary = compute_aux_state_multi(
++                                student_term_means, probe_term_teacher_pools, layers=probe_layers,
++                                operator=term_op, alpha=float(probe['term_alpha']),
++                                prev_directions=ema_term_directions, ema_beta=probe['ema_beta'],
++                            )
++                            summary['term_summary'] = term_summary
++                        summary['equal_depth_openclose'] = bool(is_seq_aux_pools(probe_teacher_pools))
++                        if aux_seg_bank is not None and vectors:
++                            orth_disc = separate_segment_vectors(aux_seg_bank, vectors)
++                            bicomp_second = (s['operator'], orth_disc, s['operator'], float(s['cal_w2']))
++                            summary['seg_bank_alpha'] = float(s['cal_w2'])
++                        event(logs, 'ev_cal_vec', request_id=pending, step=step, **summary)
++                    else:
++                        step = int(rows[0]['cal_step_idx'])
++                        groups = group_rollouts(rows, batch_size=s['train_batch_size'], rollout_n=s['rollout_n'])
++                        if reference_rows is None:
++                            with phase(logs, 'ph_ref_gen', questions=len(groups)):
++                                references = generate_references(engine, codec, groups, plan['cal_ref_sampling'],
++                                                                 max_model_len=s['score_max_model_len'])
++                        else:
++                            with phase(logs, 'ph_ref_load', questions=len(groups)):
++                                references = [reference_text(reference_rows, group[0]['question_id'], group[0]['question'])
++                                              for group in groups]
++                        positive_only = bool(s.get('cal_ib_pos', True))
++                        with phase(logs, 'ph_cal_read', step=step, trajectories=len(rows),
++                                   references=len(references), positive_only=positive_only):
++                            paired = collect_pair_states(
++                                engine, codec.tokenizer, student_tokenizer, groups, references,
++                                layer=s['layer_id'], hidden_size=hidden_size,
++                                max_context_len=s['cal_max_ctx'],
++                                prefix_tokens=s.get('cal_pref'),
++                                positive_only=positive_only,
++                                teacher_passing_qids=inbatch_teacher_passing_qids if positive_only else None,
++                                teacher_mean_cache=inbatch_teacher_mean_cache if reference_rows is not None else None,
++                            )
++                        if s.get('cal_per_item'):
++                            vectors_by_qid, vectors, summary = compute_item_states(
++                                groups, paired, layer=s['layer_id'],
++                                operator=s['operator'], alpha=s['alpha'])
++                        else:
++                            vectors, summary = compute_batch_state(
++                                paired, layer=s['layer_id'],
++                                operator=s['operator'], alpha=s['alpha'],
++                                prev_direction=last_inbatch_direction)
++                            if summary.get('usable_questions', 0) > 0 and s['layer_id'] in vectors:
++                                vec_val = vectors[s['layer_id']]
++                                if isinstance(vec_val, tuple) and len(vec_val) == 2:
++                                    last_inbatch_direction = (vec_val[0].detach().clone(), vec_val[1].detach().clone())
++                                else:
++                                    valid_diffs = [torch.stack(m[:-1]).mean(0) - m[-1] for m in paired if m is not None]
++                                    if valid_diffs:
++                                        last_inbatch_direction = torch.stack(valid_diffs).mean(0)
++                        summary['positive_only'] = positive_only
++                        if reference_rows is not None:
++                            summary['teacher_mean_cache_size'] = len(inbatch_teacher_mean_cache)
++                        event(logs, 'ev_cal_vec', request_id=pending, step=step, **summary)
++                if role == 'teacher' and float(s.get('alpha') or 0.0) > 0.0:
++                    apply_pref = s.get('cal_ap_pref')
++                    low_ent_q = s.get('cal_q')
++                    cal_g1_val = s.get('cal_g1')
++                    cal_g2_val = s.get('cal_g2')
++                    ht_tau = s.get('cal_tau')
++                    layer_alphas = s.get('cal_layer_ws')
++                    cal_var = s.get('cal_var', 'v1_01')
++                    apply_pos_only = bool(s.get('cal_ap_pos', False))
++                    row_gates = []
++                    for r in active:
++                        if apply_pos_only and not r.get('cal_local_positive', False):
++                            row_gates.append([False] * len(r['token_ids']))
++                            continue
++                        if low_ent_q is not None and 'apply_gates' not in r:
++                            raise ValueError('Missing precomputed low-entropy gates in teacher scoring request')
++                        base_g = r.get('apply_gates')
++                        if cal_var == 'v1_04':
++                            if 'disc_gates' not in r:
++                                raise ValueError('Missing precomputed discourse gates in teacher scoring request')
++                            base_g = ([a or b for a, b in zip(base_g, r['disc_gates'])]
++                                      if base_g is not None else r['disc_gates'])
++                        row_gates.append(build_span_mask(
++                            r['token_ids'], codec.eos,
++                            apply_prefix_tokens=apply_pref, precomputed_gates=base_g))
++                    total_toks = sum(len(g) for g in row_gates)
++                    steered_toks = sum(sum(g) for g in row_gates)
++                    disc_row_gates = None
++                    disc_steered_toks = 0
++                    if bicomp_second is not None:
++                        disc_row_gates = []
++                        for r in active:
++                            if cal_var in ('v2_01', 'v2_03', 'v2_04') or bool(s.get('cal_seg_bank')):
++                                if 'disc_gates' not in r:
++                                    raise ValueError('Missing precomputed discourse gates for bicomp teacher scoring')
++                                dg = build_span_mask(r['token_ids'], codec.eos, precomputed_gates=r['disc_gates'])
++                            else:
++                                dg = build_span_mask(r['token_ids'], codec.eos,
++                                                       precomputed_gates=[True] * len(r['token_ids']))
++                            disc_row_gates.append(dg)
++                        disc_steered_toks = sum(sum(g) for g in disc_row_gates)
++                    event(logs, 'ev_gate_a', request_id=pending,
++                          variant=cal_var, total_tokens=total_toks, steered_tokens=steered_toks,
++                          steered_fraction=round(steered_toks / total_toks, 6) if total_toks else 0.0,
++                          disc_steered_tokens=disc_steered_toks,
++                          disc_steered_fraction=round(disc_steered_toks / total_toks, 6) if total_toks else 0.0,
++                          cal_g1_val=cal_g1_val, cal_g2_val=cal_g2_val,
++                          layer_alphas=list(layer_alphas) if layer_alphas else None)
++                    if cal_g1_val is not None and float(cal_g1_val) > 0.0:
++                        specs = [False for _ in active]
++                        sv_specs = [build_spec(r, [True] * len(r['token_ids']),
++                                               vectors_by_qid.get(r['question_id'], vectors),
++                                               operator=s['operator'], alpha=s['alpha'])
++                                    for r in active]
++                    elif ht_tau is not None and float(ht_tau) > 0.0:
++                        specs = [False for _ in active]
++                        ht_steer_specs = [build_spec(r, [True] * len(r['token_ids']),
++                                                     vectors_by_qid.get(r['question_id'], vectors),
++                                                     operator=s['operator'], alpha=s['alpha'])
++                                          for r in active]
++                    elif bicomp_second is not None:
++                        comp1_op, comp2_vecs, comp2_op, comp2_alpha = bicomp_second
++                        specs = [build_multi_spec(r, [
++                                    ('v1_01', g1, vectors, comp1_op, s['alpha']),
++                                    ('v1_04', g2, comp2_vecs, comp2_op, comp2_alpha),
++                                 ])
++                                 for r, g1, g2 in zip(active, row_gates, disc_row_gates, strict=True)]
++                    elif term_vectors:
++                        term_apply_toks = int(s.get('cal_t_ap') or 64)
++                        term_alpha = float(s['cal_t_w'])
++                        term_op = str(s.get('cal_t_op') or 'op_a')
++                        specs = []
++                        term_toks_total = 0
++                        term_eos_count = 0
++                        for r, g_open in zip(active, row_gates, strict=True):
++                            is_eos, g_tail = build_tail_mask(r['token_ids'], codec.eos, tail_tokens=term_apply_toks)
++                            g_body = [gb and (not gt) for gb, gt in zip(g_open, g_tail)]
++                            if is_eos:
++                                term_eos_count += 1
++                                term_toks_total += sum(g_tail)
++                            specs.append(build_multi_spec(r, [
++                                ('v1_01', g_body, vectors, s['operator'], s['alpha']),
++                                ('term', g_tail, term_vectors, term_op, term_alpha),
++                            ]))
++                        event(logs, 'ev_gate_b', request_id=pending,
++                              term_eos_trajectories=term_eos_count, total_trajectories=len(active),
++                              term_steered_tokens=term_toks_total,
++                              term_steered_fraction=round(term_toks_total / total_toks, 6) if total_toks else 0.0,
++                              term_alpha=term_alpha, term_operator=term_op, term_apply_tokens=term_apply_toks)
++                    elif layer_alphas:
++                        specs = []
++                        for r, g in zip(active, row_gates, strict=True):
++                            vecs_r = vectors_by_qid.get(r['question_id'], vectors)
++                            comps = [
++                                (f'L{int(l)}', g, {int(l): vecs_r[int(l)]}, s['operator'], float(la))
++                                for l, la in zip(probe_layers, layer_alphas, strict=True)
++                                if int(l) in vecs_r
++                            ]
++                            specs.append(build_multi_spec(r, comps))
++                    else:
++                        specs = [build_spec(r, g, vectors_by_qid.get(r['question_id'], vectors),
++                                            operator=s['operator'], alpha=s['alpha'])
++                                 for r, g in zip(active, row_gates, strict=True)]
++                    if cal_g2_val is not None and float(cal_g2_val) > 0.0:
++                        raw_tangent_specs = [False for _ in active]
++                else:
++                    specs = [False for _ in active]
++                    if role == 'student_anchor' and student_sv_vectors:
++                        apply_pref = s.get('cal_ap_pref')
++                        low_ent_q = s.get('cal_q')
++                        sa_gates = []
++                        for r in active:
++                            if low_ent_q is not None and 'apply_gates' not in r:
++                                raise ValueError('Missing precomputed low-entropy gates in student_anchor scoring request')
++                            sa_gates.append(build_span_mask(
++                                r['token_ids'], codec.eos,
++                                apply_prefix_tokens=apply_pref, precomputed_gates=r.get('apply_gates')))
++                        st_total = sum(len(g) for g in sa_gates)
++                        st_steered = sum(sum(g) for g in sa_gates)
++                        event(logs, 'ev_gate_c', request_id=pending,
++                              total_tokens=st_total, steered_tokens=st_steered,
++                              steered_fraction=round(st_steered / st_total, 6) if st_total else 0.0)
++                        sa_sv_specs = [build_spec(r, g, student_sv_vectors, operator=s['operator'], alpha=s['cal_loc_w'])
++                                       for r, g in zip(active, sa_gates, strict=True)]
+                 with phase(logs,f'{role}_model_scoring',trajectories=len(active)):
+                     scores=fixed_prefix_scores(engine,active,specs,include_sampled=True) if active else []
++                    if role == 'teacher' and scores:
++                        rescored = 0
++                        for idx_s, sc in enumerate(scores):
++                            if float(sc['sampled_logps'].float().mean()) < -5.0:
++                                scores[idx_s] = fixed_prefix_scores(engine, [active[idx_s]], [specs[idx_s]], include_sampled=True)[0]
++                                rescored += 1
++                        if rescored:
++                            event(logs, 'ev_rescore_0', request_id=pending, count=rescored)
+                 values=[torch.empty(0) for _ in rows]
+                 for i,score in zip(usable,scores):values[i]=score['sampled_logps'].float().cpu()
++                if role == 'teacher' and ht_steer_specs is not None:
++                    with phase(logs, 'ph_score_m1', trajectories=len(active)):
++                        ht_steer_scores = fixed_prefix_scores(engine, active, ht_steer_specs, include_sampled=True) if active else []
++                        if ht_steer_scores:
++                            ht_rescored = 0
++                            for idx_s, sc in enumerate(ht_steer_scores):
++                                if float(sc['sampled_logps'].float().mean()) < -5.0:
++                                    ht_steer_scores[idx_s] = fixed_prefix_scores(engine, [active[idx_s]], [ht_steer_specs[idx_s]], include_sampled=True)[0]
++                                    ht_rescored += 1
++                            if ht_rescored:
++                                event(logs, 'ev_rescore_1', request_id=pending, count=ht_rescored)
++                    tau_val = float(ht_tau)
++                    ht_sum = 0.0
++                    g_sum = 0.0
++                    shift_abs_sum = 0.0
++                    tok_n = 0
++                    for idx_u, (i, raw_sc, st_sc) in enumerate(zip(usable, scores, ht_steer_scores, strict=True)):
++                        raw_lp = raw_sc['sampled_logps'].float().cpu()
++                        steer_lp = st_sc['sampled_logps'].float().cpu()
++                        probs16 = torch.softmax(raw_sc['logps'].float().cpu(), dim=-1)
++                        h_t = -(probs16 * probs16.clamp_min(1e-12).log()).sum(dim=-1)
++                        g_t = h_t / (h_t + tau_val)
++                        delta = g_t * (steer_lp - raw_lp)
++                        mixed_lp = raw_lp + delta
++                        values[i] = mixed_lp
++                        scores[idx_u] = {**raw_sc, "sampled_logps": mixed_lp}
++                        ht_sum += float(h_t.sum())
++                        g_sum += float(g_t.sum())
++                        shift_abs_sum += float(delta.abs().sum())
++                        tok_n += int(h_t.numel())
++                    event(logs, 'ev_mix_stat', request_id=pending,
++                          ht_tau=tau_val, total_tokens=tok_n,
++                          mean_ht=round(ht_sum / tok_n, 5) if tok_n else 0.0,
++                          mean_g=round(g_sum / tok_n, 5) if tok_n else 0.0,
++                          mean_abs_logp_shift=round(shift_abs_sum / tok_n, 5) if tok_n else 0.0)
+                 if role=='teacher' and s.get('enable_diag'):
+                     from rt_core.engine.diag_monitor import save_top16
+                     top16=[{'ids':torch.empty((0,16),dtype=torch.int32),'logps':torch.empty((0,16)),
+@@ -115,11 +439,57 @@
+                         'plan_binding':plan['binding'],
+                         'sha256':file_sha256(target/'top16.pt.gz'),'assets':assets,
+                         'source_ids':request['source_ids']})
++                extra_receipt={}
++                if role=='teacher' and plan['training_loss']['loss_type']=='loss_c':
++                    from rt_core.engine.aux_contrast import score_masked_teacher
++                    c_values=score_masked_teacher(engine,codec,rows,usable,active,logs,pending)
++                    atomic_torch(target/'contrastive_logps.pt',c_values)
++                    extra_receipt['contrastive_sha256']=file_sha256(target/'contrastive_logps.pt')
++                if role == 'teacher' and sv_specs is not None:
++                    with phase(logs, 'ph_score_m2', trajectories=len(active)):
++                        sv_scores = fixed_prefix_scores(engine, active, sv_specs, include_sampled=True) if active else []
++                        if sv_scores:
++                            sv_rescored = 0
++                            for idx_s, sc in enumerate(sv_scores):
++                                if float(sc['sampled_logps'].float().mean()) < -5.0:
++                                    sv_scores[idx_s] = fixed_prefix_scores(engine, [active[idx_s]], [sv_specs[idx_s]], include_sampled=True)[0]
++                                    sv_rescored += 1
++                            if sv_rescored:
++                                event(logs, 'ev_rescore_2', request_id=pending, count=sv_rescored)
++                    sv_values = [torch.empty(0) for _ in rows]
++                    for i, score in zip(usable, sv_scores):
++                        sv_values[i] = score['sampled_logps'].float().cpu()
++                    atomic_torch(target/'steered_logps.pt', sv_values)
++                    extra_receipt['steered_sha256'] = file_sha256(target/'steered_logps.pt')
++                if role == 'teacher' and raw_tangent_specs is not None:
++                    with phase(logs, 'ph_score_m3', trajectories=len(active)):
++                        raw_scores = fixed_prefix_scores(engine, active, raw_tangent_specs, include_sampled=True) if active else []
++                        if raw_scores:
++                            raw_rescored = 0
++                            for idx_s, sc in enumerate(raw_scores):
++                                if float(sc['sampled_logps'].float().mean()) < -5.0:
++                                    raw_scores[idx_s] = fixed_prefix_scores(engine, [active[idx_s]], [raw_tangent_specs[idx_s]], include_sampled=True)[0]
++                                    raw_rescored += 1
++                            if raw_rescored:
++                                event(logs, 'ev_rescore_3', request_id=pending, count=raw_rescored)
++                    raw_values = [torch.empty(0) for _ in rows]
++                    for i, score in zip(usable, raw_scores):
++                        raw_values[i] = score['sampled_logps'].float().cpu()
++                    atomic_torch(target/'raw_teacher_logps.pt', raw_values)
++                    extra_receipt['raw_teacher_sha256'] = file_sha256(target/'raw_teacher_logps.pt')
++                if role == 'student_anchor' and sa_sv_specs is not None:
++                    with phase(logs, 'ph_score_m4', trajectories=len(active)):
++                        sa_scores = fixed_prefix_scores(engine, active, sa_sv_specs, include_sampled=True) if active else []
++                    sa_values = [torch.empty(0) for _ in rows]
++                    for i, score in zip(usable, sa_scores):
++                        sa_values[i] = score['sampled_logps'].float().cpu()
++                    atomic_torch(target/'steered_logps.pt', sa_values)
++                    extra_receipt['steered_student_sha256'] = file_sha256(target/'steered_logps.pt')
+                 atomic_torch(target/'observed_logps.pt',values)
+                 atomic_json(done,{'request_id':pending,'request_schema':REQUEST_SCHEMA,
+                     'plan_binding':plan['binding'],'role':role,
+                     'sha256':file_sha256(target/'observed_logps.pt'),
+-                    'source_ids':request['source_ids'],'assets':assets})
++                    'source_ids':request['source_ids'],'assets':assets,**extra_receipt})
+             pending=None
+         time.sleep(.05)
+ 
+@@ -147,7 +517,7 @@
+     folder.mkdir(parents=True,exist_ok=True)
+     lock=(folder/'service.lock').open('a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+     (folder/'stop.json').unlink(missing_ok=True)
+-    roles=['teacher']+(['reference','student_anchor'] if plan['training_loss']['loss_type']=='loss_b' else [])
++    roles=['teacher']+(['reference','student_anchor'] if plan['training_loss']['loss_type']=='loss_b' else ['student_anchor'] if (plan.get('cal_local') or plan.get('cal_anc_meta')) else [])
+     children=[];births=[];logs=[]
+     def interrupted(signum,frame):raise KeyboardInterrupt()
+     signal.signal(signal.SIGTERM,interrupted)
+--- a/src/rt_core/engine/score_prep.py
++++ b/src/rt_core/engine/score_prep.py
+@@ -22,30 +22,43 @@
+ 
+ 
+ def validate_assets(plan):
+-    s = plan['settings']
+-    path = ROOT/s['vec_file']
+-    bank = torch.load(path, map_location='cpu', weights_only=True)
++    if plan.get('cal_mode') != 'mode_b' or plan['settings']['vec_file'] is not None:
++        raise ValueError('Expected dynamic SV without a frozen bank')
+     model_ids = {role: checkpoint_content_id(ROOT/plan[role]) for role in ('student', 'teacher')}
+-    if (bank['identity']['checkpoint_content_id'] != model_ids['teacher']
+-            or bank['identity']['step'] != 0 or bank['method']['direction'] != 'S-T'
+-            or bank['method']['granularity'] != 'global' or list(bank['method']['layers']) != [s['layer_id']]):
+-        raise ValueError('Teacher global bank layer, checkpoint or direction does not match training')
+-    if plan.get('data_policy')=='all_train':
+-        identity=bank['identity']
+-        if (identity.get('data_policy')!='all_train'
+-                or identity.get('question_source_sha256')!=plan['question_source_sha256']
+-                or identity.get('training_ids_sha256')!=plan['training_ids_sha256']):
+-            raise ValueError('Teacher SV bank must come from the same complete training question pool')
++    if reference := plan.get('cal_ref_records'):
++        if reference['model_content_id'] != model_ids['teacher']:
++            raise ValueError('Frozen reference rollouts were generated by a different teacher checkpoint')
++        if file_sha256(ROOT / reference['path']) != reference['sha256']:
++            raise ValueError('Frozen teacher reference rollouts changed after plan creation')
++    if probe := plan.get('cal_aux'):
++        if file_sha256(ROOT / probe['probe_set']) != probe['probe_set_sha256']:
++            raise ValueError('Frozen SV probe set changed after plan creation')
++        if file_sha256(ROOT / probe['teacher_pools']) != probe['teacher_pools_sha256']:
++            raise ValueError('Frozen SV probe teacher pools changed after plan creation')
++        if probe.get('cal_axes_val') and file_sha256(ROOT / probe['cal_axes_val']) != probe['cal_axes_val_sha256']:
++            raise ValueError('Frozen SV orthogonalization axes changed after plan creation')
++        if probe.get('cal_seg_bank_val') and file_sha256(ROOT / probe['cal_seg_bank_val']) != probe['seg_bank_sha256']:
++            raise ValueError('Equal-depth discourse SV bank changed after plan creation')
++    if sv_stu := plan.get('cal_local'):
++        model_ids['student_anchor'] = model_ids['student']
++        if file_sha256(ROOT / sv_stu['path']) != sv_stu['sha256']:
++            raise ValueError('Frozen student SV file changed after plan creation')
++    if cf_bank := plan.get('cal_bank'):
++        if file_sha256(ROOT / cf_bank['path']) != cf_bank['sha256']:
++            raise ValueError('Frozen cross-family SV bank changed after plan creation')
++    if plan.get('cal_anc_meta'):
++        model_ids['student_anchor'] = model_ids['student']
+     if plan['training_loss']['loss_type'] == 'loss_b':
+         reference = ROOT/plan['training_loss']['reference_model']
+         model_ids['reference'] = checkpoint_content_id(reference)
++        model_ids['student_anchor'] = model_ids['student']
+         def family(path):
+             cfg=read_json(path/'config.json');cfg=cfg.get('text_config',cfg)
+             return cfg['model_type'].replace('_moe','')
+         if family(reference) != family(ROOT/plan['teacher']):
+             raise ValueError('Ref must belong to the teacher release family')
+     from rt_core.stage_spec import codec_key
+-    return {'model_content_ids': model_ids, 'vec_file_sha256': file_sha256(path),
++    return {'model_content_ids': model_ids, 'vec_file_sha256': None,
+             'codecs':{role:codec_key(codec) for role,codec in codecs_for_plan(plan).items()}}
+ 
+ 
+@@ -94,7 +107,67 @@
+         if settings.loss_type=='loss_b':
+             native['student_anchor']={'id':row['id'],'key':row['id'],
+                 'prompt_token_ids':row['prompt_token_ids'],'token_ids':row['token_ids']}
+-        prepared.append({'source':row,'alignment':alignment,'native':native})
++        source_row = {k: v for k, v in row.items() if k != '_student_h16'}
++        s_cfg = plan.get('settings', {})
++        low_ent_q = s_cfg.get('cal_q')
++        protect_math = bool(s_cfg.get('cal_prot'))
++        cal_var = s_cfg.get('cal_var', 'v1_01')
++        cal_anc_val = float(s_cfg.get('cal_anc') or 0.0)
++        use_student_sv = bool(s_cfg.get('cal_loc_vec')) and float(s_cfg.get('cal_loc_w') or 0.0) > 0.0
++        if (use_student_sv or cal_anc_val > 0.0) and 'student_anchor' not in native:
++            native['student_anchor'] = {'id': row['id'], 'key': row['id'],
++                'prompt_token_ids': row['prompt_token_ids'], 'token_ids': row['token_ids']}
++        if 'teacher' in native:
++            from rt_core.engine.batch_cal import (
++                build_span_mask, build_seg_boundary_mask, build_act_sel_mask,
++                build_ref_sel_mask, build_act_group_mask, pack_bool_gates,
++                tail_keep_len,
++            )
++            t_gates = None
++            bnd_gates = None
++            if low_ent_q is not None:
++                if '_student_h16' not in row:
++                    raise ValueError('Low-entropy SV gating requires _student_h16 from current student rollout')
++                clean_keep = (
++                    tail_keep_len(
++                        row['token_ids'], codecs['student'].eos, sampled_stop_id=row.get('sampled_stop_id')
++                    )
++                    if s_cfg.get('mask_tail_rep')
++                    else None
++                )
++                t_gates = build_ref_sel_mask(
++                    alignment, row['_student_h16'], codecs['teacher'].eos, quantile=low_ent_q,
++                    teacher_raw_bytes=codecs['teacher'].raw, protect_math_tokens=protect_math,
++                    max_student_pos=clean_keep)
++                native['teacher']['apply_gates_hex'] = pack_bool_gates(t_gates)
++                if use_student_sv:
++                    s_gates = build_act_sel_mask(
++                        row['token_ids'], row['_student_h16'], codecs['student'].eos, quantile=low_ent_q,
++                        student_raw_bytes=codecs['student'].raw, protect_math_tokens=protect_math,
++                        max_student_pos=clean_keep)
++                    native['student_anchor']['apply_gates_hex'] = pack_bool_gates(s_gates)
++            if cal_var in ('v2_01', 'v2_03', 'v2_04', 'v1_04') or bool(s_cfg.get('cal_seg_bank')):
++                from rt_core.engine.batch_cal import SEG_MIN_POS
++                use_eqdepth_late = bool(s_cfg.get('cal_seg_bank'))
++                is_late_nl = cal_var == 'v2_04' or use_eqdepth_late
++                min_pos = int(s_cfg.get('cal_seg_pos', 1536)) if use_eqdepth_late else (SEG_MIN_POS if is_late_nl else 0)
++                bnd_gates = build_seg_boundary_mask(
++                    native['teacher']['token_ids'], codecs['teacher'].eos, codecs['teacher'].raw,
++                    min_position=min_pos, newline_only=is_late_nl)
++                native['teacher']['disc_gates_hex'] = pack_bool_gates(bnd_gates)
++            if ((s_cfg.get('cal_g1') or 0.0) > 0.0
++                    or (s_cfg.get('cal_g2') or 0.0) > 0.0
++                    or cal_anc_val > 0.0):
++                if cal_var == 'v1_04' and t_gates is None:
++                    eff_t_gates = [False] * len(native['teacher']['token_ids'])
++                else:
++                    eff_t_gates = build_span_mask(
++                        native['teacher']['token_ids'], codecs['teacher'].eos,
++                        apply_prefix_tokens=s_cfg.get('cal_ap_pref'), precomputed_gates=t_gates)
++                eff_cf_gates = ([a or b for a, b in zip(eff_t_gates, bnd_gates)]
++                                if bnd_gates is not None else eff_t_gates)
++                source_row['style_mask_hex'] = pack_bool_gates(build_act_group_mask(alignment, eff_cf_gates))
++        prepared.append({'source':source_row,'alignment':alignment,'native':native})
+ 
+ 
+     return {'plan_binding':plan['binding'],'rows':prepared,'seed':42}
+--- a/src/rt_core/engine/score_req.py
++++ b/src/rt_core/engine/score_req.py
+@@ -167,6 +167,10 @@
+         raise ValueError('Scoring role is absent from this request')
+     fields = ['native_'+role+'_'+field for field in ('prompt_token_ids', 'token_ids')]
+     names = [item for field in fields for item in (field, field+'_offsets')]
++    if role == 'teacher':
++        names.extend(('metadata_utf8', 'source_token_ids', 'source_token_ids_offsets'))
++    elif role == 'student_anchor':
++        names.append('metadata_utf8')
+     arrays = _arrays(path, manifest['payload'], names)
+     count = len(manifest['source_ids'])
+     parts = [_slices(arrays, field, count) for field in fields]
+@@ -176,6 +180,48 @@
+     rows = [{'id': source_id, 'key': manifest['native_keys'][role][i],
+              'prompt_token_ids': parts[0][i].tolist(), 'token_ids': parts[1][i].tolist()}
+             for i, source_id in enumerate(manifest['source_ids'])]
++    if role == 'teacher':
++        metadata = json.loads(arrays['metadata_utf8'].tobytes().decode('utf-8'))
++        source_tokens = _slices(arrays, 'source_token_ids', count)
++        steps = set()
++        for row, record, tokens in zip(rows, metadata['rows'], source_tokens, strict=True):
++            source = record['source']
++            if row['id'] != source['id']:
++                raise ValueError('Mode-B metadata belongs to another rollout')
++            row.update(question_id=source['question_id'], question=source['question'],
++                       source_token_ids=tokens.tolist(), cal_step_idx=source['cal_step_idx'])
++            if 'cal_local_positive' in source:
++                row['cal_local_positive'] = bool(source['cal_local_positive'])
++            if 'cal_local_normal_eos' in source:
++                row['cal_local_normal_eos'] = bool(source['cal_local_normal_eos'])
++            if 'sv_teacher_positive' in source:
++                row['sv_teacher_positive'] = bool(source['sv_teacher_positive'])
++            t_meta = record.get('native', {}).get('teacher', {})
++            if 'apply_gates_hex' in t_meta:
++                n_tok = len(row['token_ids'])
++                raw_g = bytes.fromhex(t_meta['apply_gates_hex'])
++                if len(raw_g) != (n_tok + 7) // 8:
++                    raise ValueError('Packed gate byte length mismatch in scoring request')
++                row['apply_gates'] = [bool(x) for x in np.unpackbits(np.frombuffer(raw_g, dtype=np.uint8))[:n_tok].tolist()] if n_tok else []
++            if 'disc_gates_hex' in t_meta:
++                n_tok = len(row['token_ids'])
++                raw_dg = bytes.fromhex(t_meta['disc_gates_hex'])
++                if len(raw_dg) != (n_tok + 7) // 8:
++                    raise ValueError('Packed discourse gate byte length mismatch in scoring request')
++                row['disc_gates'] = [bool(x) for x in np.unpackbits(np.frombuffer(raw_dg, dtype=np.uint8))[:n_tok].tolist()] if n_tok else []
++            steps.add(source['cal_step_idx'])
++        if len(steps) != 1 or min(steps) < 1:
++            raise ValueError('Mode-B request mixes training steps')
++    elif role == 'student_anchor':
++        metadata = json.loads(arrays['metadata_utf8'].tobytes().decode('utf-8'))
++        for row, record in zip(rows, metadata['rows'], strict=True):
++            sa_meta = record.get('native', {}).get('student_anchor', {})
++            if 'apply_gates_hex' in sa_meta:
++                n_tok = len(row['token_ids'])
++                raw_g = bytes.fromhex(sa_meta['apply_gates_hex'])
++                if len(raw_g) != (n_tok + 7) // 8:
++                    raise ValueError('Packed student gate byte length mismatch in scoring request')
++                row['apply_gates'] = [bool(x) for x in np.unpackbits(np.frombuffer(raw_g, dtype=np.uint8))[:n_tok].tolist()] if n_tok else []
+     return manifest, rows
+ 
+ 
+--- a/src/rt_core/engine/train_adapt.py
++++ b/src/rt_core/engine/train_adapt.py
+@@ -40,7 +40,15 @@
+         result = distillation_loss(reply['alignment'], tensors['old_log_probs'][i, :length],
+             reply['teacher_logps'], settings=settings, reference_logps=reply.get('reference_logps'),
+             student_anchor_logps=reply.get('student_anchor_logps'),
+-            contrastive_logps=reply.get('contrastive_logps'), response_mask=original_mask[i, :length])
++            contrastive_logps=reply.get('contrastive_logps'),
++            steered_teacher_logps=reply.get('steered_teacher_logps'),
++            raw_teacher_logps=reply.get('raw_teacher_logps'),
++            steered_student_logps=reply.get('steered_student_logps'),
++            style_mask=reply.get('style_mask'), cal_g1_val=reply.get('cal_g1_val', 0.0),
++            cal_g2_val=reply.get('cal_g2_val', 0.0),
++            cal_ef_val=reply.get('cal_ef_val', 2.0),
++            cal_anc_val=reply.get('cal_anc_val', 0.0),
++            response_mask=original_mask[i, :length])
+         advantage[i, :length] = result.advantages.to(advantage)
+         effective[i, :length] = result.alignment_mask.to(effective.device)
+         counts.append(result.valid_tokens)
+--- a/src/rt_core/engine/train_entry.py
++++ b/src/rt_core/engine/train_entry.py
+@@ -236,7 +236,7 @@
+     if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
+             or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
+             or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
+-            or plan['training_loss']['loss_type']!='loss_a'):
++            or plan['training_loss']['loss_type'] not in ('loss_a', 'loss_b', 'loss_c')):
+         raise ValueError('Fresh formal start requires the authorized 1024-question pool, at most 64 steps and batch32 x4 RT recipe')
+ 
+ 
+@@ -270,7 +270,13 @@
+     def count(name):return sum(e['phase']==name for e in phases)
+     ranks=len(plan.get('settings',{}).get('gpu_pool',(0,1)))
+     tracker=root/'checkpoints/latest_checkpointed_iteration.txt'
++    cached = 'cal_ref_records' in plan
++    probed = 'cal_aux' in plan
++    frozen_cf = 'cal_bank' in plan
+     if (updates!=[1,2] or count('teacher_scoring_phase')!=2
++            or count('ph_ref_gen') != (0 if (cached or probed or frozen_cf) else 2)
++            or count('ph_ref_load') != (2 if (cached and not probed and not frozen_cf) else 0)
++            or count('ph_cal_read') != (0 if frozen_cf else 2)
+             or count('student_rollout_logprob_reuse')!=2 or count('student_logprob')!=0
+             or plan.get('student_logprob_source')!=STUDENT_LOGPROB_SOURCE
+             or count('student_rollout_weight_sync')<2 or count('teacher_sleep_ack')!=2
+@@ -315,9 +321,79 @@
+     parser.add_argument('--wait-seconds',type=int,default=3600,help="")
+     parser.add_argument('--run-name');parser.add_argument('--layer-id',type=int,default=29)
+     parser.add_argument('--out-root',help="")
+-    parser.add_argument('--operator',choices=['op_a','op_b'],default='op_a')
++    parser.add_argument('--operator',choices=['op_a','op_b','op_e','op_i','op_j','op_k'],default='op_a')
+     parser.add_argument('--alpha',type=float,default=.1);parser.add_argument('--vec-file')
++    parser.add_argument('--cal-max-ctx', type=int, default=VerlSettings.cal_max_ctx,
++                        help="")
+     from rt_core.gen_policy import DEFAULT_MAX_GENERATION_LENGTH,DEFAULT_STUDENT_PRESENCE_PENALTY
++    parser.add_argument('--reference-max-tokens', type=int,
++                        help="")
++    parser.add_argument('--cal-aux-set', help="")
++    parser.add_argument('--cal-aux-pool', help="")
++    parser.add_argument('--cal-ema', type=float, default=VerlSettings.cal_ema,
++                        help="")
++    parser.add_argument('--cal-pref', type=int, default=None,
++                        help="")
++    parser.add_argument('--cal-layers', default=None,
++                        help="")
++    parser.add_argument('--cal-layer-ws', default=None,
++                        help="")
++    parser.add_argument('--cal-ap-pref', type=int, default=None,
++                        help="")
++    parser.add_argument('--cal-q', type=float, default=None,
++                        help="")
++    parser.add_argument('--cal-prot', action='store_true',
++                        help="")
++    parser.add_argument('--cal-axes', default=None,
++                        help="")
++    parser.add_argument('--cal-g1', type=float, default=None,
++                        help="")
++    parser.add_argument('--cal-g2', type=float, default=None,
++                        help="")
++    parser.add_argument('--cal-ef', type=float, default=VerlSettings.cal_ef,
++                        help="")
++    parser.add_argument('--cal-per-item', action='store_true',
++                        help="")
++    parser.add_argument('--cal-loc-vec', default=None,
++                        help="")
++    parser.add_argument('--cal-loc-layer', type=int, default=None,
++                        help="")
++    parser.add_argument('--cal-loc-w', type=float, default=None,
++                        help="")
++    parser.add_argument('--cal-bank', default=None,
++                        help="")
++    parser.add_argument('--cal-var', choices=['v1_01','v1_02','v1_03','v1_04','v2_01','v2_02','v2_03','v2_04'],
++                        default='v1_01', help="")
++    parser.add_argument('--cal-w2', type=float, default=None,
++                        help="")
++    parser.add_argument('--cal-seg-bank', default=None,
++                        help="")
++    parser.add_argument('--cal-seg-pos', type=int, default=VerlSettings.cal_seg_pos,
++                        help="")
++    parser.add_argument('--cal-anc', type=float, default=None,
++                        help="")
++    parser.add_argument('--cal-t-pool', default=None,
++                        help="")
++    parser.add_argument('--cal-t-cls', type=int, default=VerlSettings.cal_t_cls,
++                        help="")
++    parser.add_argument('--cal-t-ap', type=int, default=VerlSettings.cal_t_ap,
++                        help="")
++    parser.add_argument('--cal-t-w', type=float, default=None,
++                        help="")
++    parser.add_argument('--cal-t-op', choices=['op_a', 'op_e'], default=VerlSettings.cal_t_op,
++                        help="")
++    parser.add_argument('--cal-tau', type=float, default=None,
++                        help="")
++    parser.add_argument('--no-cal-ib-pos', action='store_true',
++                        help="")
++    parser.add_argument('--cal-ap-pos', action='store_true',
++                        help="")
++    parser.add_argument('--lr-scheduler', choices=['constant','cosine'], default='constant',
++                        help="")
++    parser.add_argument('--min-lr-ratio', type=float, default=None,
++                        help="")
++    parser.add_argument('--mask-tail-rep', action='store_true',
++                        help="")
+     parser.add_argument('--presence-penalty',type=float,default=DEFAULT_STUDENT_PRESENCE_PENALTY,help="")
+     parser.add_argument('--anchor-coef',type=float,default=.5)
+     parser.add_argument('--reference-model',default='assets/models/Qwen3.5-0.8B')
+@@ -401,20 +477,63 @@
+         evaluation_max_response_length=args.evaluation_max_response_length,
+         train_batch_size=args.batch_size if args.batch_size is not None else (len(students) if args.acceptance_run else 32),
+         total_steps=args.total_steps if args.total_steps is not None else (2 if args.acceptance_run else 64),layer_id=args.layer_id,
+-        operator=args.operator,alpha=args.alpha,
++        operator=args.operator,alpha=args.alpha,cal_max_ctx=args.cal_max_ctx,
++        reference_max_tokens=args.reference_max_tokens,cal_aux_set=args.cal_aux_set,
++        cal_aux_pool=args.cal_aux_pool,cal_ema=args.cal_ema,
++        cal_pref=args.cal_pref,
++        cal_layers=tuple(int(x) for x in args.cal_layers.split(',')) if args.cal_layers else None,
++        cal_layer_ws=tuple(float(x) for x in args.cal_layer_ws.split(',')) if args.cal_layer_ws else None,
++        cal_ap_pref=args.cal_ap_pref,
++        cal_q=args.cal_q,
++        cal_prot=bool(args.cal_prot),cal_axes=args.cal_axes,
++        cal_g1=args.cal_g1,cal_g2=args.cal_g2,
++        cal_ef=args.cal_ef,cal_per_item=bool(args.cal_per_item),
++        cal_loc_vec=args.cal_loc_vec,cal_loc_layer=args.cal_loc_layer,
++        cal_loc_w=args.cal_loc_w,
++        cal_bank=args.cal_bank,cal_var=args.cal_var,
++        cal_w2=args.cal_w2,cal_seg_bank=args.cal_seg_bank,
++        cal_seg_pos=args.cal_seg_pos,cal_anc=args.cal_anc,
++        cal_t_pool=args.cal_t_pool,cal_t_cls=args.cal_t_cls,
++        cal_t_ap=args.cal_t_ap,cal_t_w=args.cal_t_w,
++        cal_t_op=args.cal_t_op,cal_tau=args.cal_tau,
++        cal_ib_pos=not bool(args.no_cal_ib_pos),
++        cal_ap_pos=bool(args.cal_ap_pos),
++        lr_scheduler=args.lr_scheduler,min_lr_ratio=args.min_lr_ratio,
++        mask_tail_rep=bool(args.mask_tail_rep),
+         presence_penalty=args.presence_penalty,gpu_wait_seconds=args.wait_seconds,
+         monitor_evaluation=not args.acceptance_run,enable_diag=args.diag_metrics,evaluation_freq=args.evaluation_freq,
+         save_freq=args.save_freq,checkpoint_retention=args.checkpoint_retention,
+-        run_name=args.run_name or f'verl_{args.loss}_st_T{args.layer_id}_{args.operator}{args.alpha:g}_pp{args.presence_penalty:g}_len{args.max_response_length}_seed42_{layout}_{"acceptance_minimal_v1" if args.acceptance_run else "formal_minimal_v1"}')
++        run_name=args.run_name or VerlSettings.run_name)
+     if settings.gpu_profile in MIXED_GPU_PROFILES and not args.plan_only:
+         check_a100_3090(pool,settings.gpu_profile)
+     if args.vec_file:settings=replace(settings,vec_file=args.vec_file)
+     loss=TrainingLossConfig(loss_type=args.loss,anchor_coef=args.anchor_coef,reference_model=args.reference_model)
+     experiment=read_json(ROOT/args.config)
+     if args.out_root:experiment['out_root']=args.out_root
++    if not args.run_name:
++        from rt_core.engine.batch_cal import ref_records_path
++        if args.cal_bank is not None:
++            reference_tag = f'bank_{args.cal_var}'
++        elif args.cal_aux_set is not None:
++            reference_tag = 'aux64'
++        else:
++            reference_path = ref_records_path(experiment, args.reference_max_tokens)
++            reference_tag = ('cached_ref' if reference_path is not None
++                             else f'Tref{args.reference_max_tokens or min(args.cal_max_ctx, args.max_response_length)}')
++        schedule = 'acceptance_minimal_v1' if args.acceptance_run else 'formal_minimal_v1'
++        run_name = (f'verl_{args.loss}_mode_b_rt_T{args.layer_id}_{args.operator}{args.alpha:g}'
++                    f'_pp{args.presence_penalty:g}_len{args.max_response_length}_ctx{args.cal_max_ctx}'
++                    f'_{reference_tag}_seed42_{layout}_{schedule}')
++        settings=replace(settings,run_name=run_name)
+     plan=build_verl_plan(experiment,settings,loss)
+-    if args.prepare or args.run or args.acceptance_run:
+-        use_frozen_runtime(ROOT / plan['output'] / 'meta/spec.json')
++    frozen = ROOT / plan['output'] / 'meta/spec.json'
++    if (args.prepare or args.run or args.acceptance_run) and frozen.is_file():
++        previous = read_json(frozen)
++        fields = ('cal_proto', 'cal_ref_sampling', 'cal_ref_records', 'cal_aux',
++                  'cal_bank', 'cal_anc_meta')
++        if any(previous.get(field) != plan.get(field) for field in fields):
++            raise ValueError('Use a separate run name when changing the dynamic SV protocol or teacher references')
++        use_frozen_runtime(frozen)
+     if args.acceptance_run:plan['run_purpose']='two_step_gpu_acceptance'
+     else:plan['run_purpose']='formal_training'
+     if args.plan_only:
+--- a/src/rt_core/engine/plan_builder.py
++++ b/src/rt_core/engine/plan_builder.py
+@@ -63,7 +63,43 @@
+     layer_id: int = 29
+     alpha: float = 0.1
+     operator: str = 'op_a'
+-    vec_file: str = DEFAULT_BANK
++    vec_file: str | None = None
++    cal_max_ctx: int = 24575
++    reference_max_tokens: int | None = None
++    cal_aux_set: str | None = None
++    cal_aux_pool: str | None = None
++    cal_ema: float = 0.85
++    cal_pref: int | None = None
++    cal_layers: tuple[int, ...] | None = None
++    cal_layer_ws: tuple[float, ...] | None = None
++    cal_ap_pref: int | None = None
++    cal_q: float | None = None
++    cal_prot: bool = False
++    cal_axes: str | None = None
++    cal_g1: float | None = None
++    cal_g2: float | None = None
++    cal_ef: float = 2.0
++    cal_per_item: bool = False
++    cal_loc_vec: str | None = None
++    cal_loc_layer: int | None = None
++    cal_loc_w: float | None = None
++    cal_bank: str | None = None
++    cal_var: str = 'v1_01'
++    cal_w2: float | None = None
++    cal_seg_bank: str | None = None
++    cal_seg_pos: int = 1536
++    cal_anc: float | None = None
++    cal_t_pool: str | None = None
++    cal_t_cls: int = 48
++    cal_t_ap: int = 64
++    cal_t_w: float | None = None
++    cal_t_op: str = 'op_a'
++    cal_tau: float | None = None
++    cal_ib_pos: bool = True
++    cal_ap_pos: bool = False
++    lr_scheduler: str = 'constant'
++    min_lr_ratio: float | None = None
++    mask_tail_rep: bool = False
+     teacher_memory: float = 0.75
+     reference_memory: float = 0.06
+     anchor_memory: float = 0.18
+@@ -130,6 +166,106 @@
+             raise ValueError('Evaluation response length must be a positive integer')
+         if not 0 <= self.layer_id < 40:raise ValueError('Invalid teacher block')
+         validate_operator(self.operator, self.alpha)
++        if self.vec_file is not None:
++            raise ValueError('Mode-B does not accept a static SV bank')
++        if not 1 < self.cal_max_ctx < self.score_max_model_len:
++            raise ValueError('Mode-B capture context must be shorter than the scorer context')
++        if self.reference_max_tokens is not None and not 0 < self.reference_max_tokens < self.score_max_model_len:
++            raise ValueError('Teacher reference length must leave room for its prompt')
++        if (self.cal_aux_set is None) != (self.cal_aux_pool is None):
++            raise ValueError('Mode-B probe mode requires both cal_aux_set and cal_aux_pool')
++        if not 0.0 <= self.cal_ema < 1.0:
++            raise ValueError('Mode-B EMA beta must lie in [0, 1)')
++        if self.cal_pref is not None and self.cal_pref < 1:
++            raise ValueError('Mode-B prefix token cap must be positive')
++        if self.cal_layers is not None:
++            if not self.cal_layers or any(not 0 <= int(l) < 40 for l in self.cal_layers) or len(set(self.cal_layers)) != len(self.cal_layers):
++                raise ValueError('Mode-B teacher layers must be unique indices in [0, 40)')
++        if self.cal_layer_ws is not None:
++            if self.cal_layers is None or len(self.cal_layer_ws) != len(self.cal_layers):
++                raise ValueError('Mode-B cal_layer_ws must match cal_layers in length')
++            if self.operator not in ('op_a', 'op_e'):
++                raise ValueError('Mode-B per-layer alphas require op_a or op_e operator')
++            for la in self.cal_layer_ws:
++                if not float(la) > 0.0:
++                    raise ValueError('Mode-B per-layer alphas must be positive')
++                validate_operator('op_a', float(la))
++        if self.cal_ap_pref is not None and self.cal_ap_pref < 1:
++            raise ValueError('Mode-B apply prefix token cap must be positive')
++        if self.cal_q is not None and not 0.0 < float(self.cal_q) < 1.0:
++            raise ValueError('Mode-B low-entropy gate quantile must lie strictly in (0, 1)')
++        if self.cal_prot and self.cal_q is None:
++            raise ValueError('Mode-B protect_math_tokens requires cal_q')
++        if self.cal_axes is not None and self.cal_aux_set is None:
++            raise ValueError('Mode-B cal_axes_val requires probe mode (cal_aux_set)')
++        if self.cal_g1 is not None:
++            if not float(self.cal_g1) > 0.0:
++                raise ValueError('Mode-B cal_g1_val must be positive')
++            if self.cal_q is None:
++                raise ValueError('Mode-B cal_g1_val requires cal_q')
++        if self.cal_g2 is not None:
++            if not float(self.cal_g2) > 0.0:
++                raise ValueError('Mode-B cal_g2 must be positive')
++            if self.cal_q is None:
++                raise ValueError('Mode-B cal_g2 requires cal_q')
++            if self.cal_g1 is not None:
++                raise ValueError('Choose either cal_g2 or cal_g1, not both')
++            if not float(self.cal_ef) > 0.0:
++                raise ValueError('Mode-B cal_ef must be positive')
++        if self.cal_per_item and self.cal_aux_set is not None:
++            raise ValueError('Mode-B per_question uses batch teacher references, not cal_aux_set')
++        if any(v is not None for v in (self.cal_loc_vec, self.cal_loc_layer, self.cal_loc_w)):
++            if any(v is None for v in (self.cal_loc_vec, self.cal_loc_layer, self.cal_loc_w)):
++                raise ValueError('Student-side SV requires cal_loc_vec, cal_loc_layer, and cal_loc_w')
++            if not 0 <= int(self.cal_loc_layer) < 36:
++                raise ValueError('Invalid student cal layer')
++            validate_operator(self.operator, float(self.cal_loc_w))
++        if self.cal_var not in ('v1_01', 'v1_02', 'v1_03', 'v1_04', 'v2_01', 'v2_02', 'v2_03', 'v2_04'):
++            raise ValueError(f'Unknown dynamic SV variant: {self.cal_var}')
++        if self.cal_bank is not None:
++            if self.cal_aux_set is not None or self.cal_per_item or self.cal_seg_bank is not None:
++                raise ValueError('cal_bank_meta cannot be combined with online cal_aux_set, cal_per_item, or cal_seg_bank')
++        elif self.cal_var != 'v1_01' or (self.cal_w2 is not None and self.cal_seg_bank is None):
++            raise ValueError('Non-default cal_var requires cal_bank_meta, and cal_w2 requires v2_* or cal_seg_bank')
++        if self.cal_seg_bank is not None:
++            if self.cal_aux_set is None:
++                raise ValueError('cal_seg_bank requires online probe mode (cal_aux_set)')
++            if self.operator != 'op_a':
++                raise ValueError('cal_seg_bank requires op_a operator')
++            if self.cal_w2 is None or not 0.0 < float(self.cal_w2) <= 1.0:
++                raise ValueError('cal_seg_bank requires cal_w2 in (0, 1]')
++            if int(self.cal_seg_pos) < 0:
++                raise ValueError('cal_seg_pos must be nonnegative')
++        elif self.cal_var.startswith('v2_'):
++            if self.cal_w2 is None or not 0.0 < float(self.cal_w2) <= 1.0:
++                raise ValueError('Bi-component SV variants require cal_w2 in (0, 1]')
++        elif self.cal_w2 is not None:
++            raise ValueError('cal_w2 is only valid with v2_* cal_var or cal_seg_bank')
++        if self.cal_anc is not None and not float(self.cal_anc) > 0.0:
++            raise ValueError('cal_anc must be positive when set')
++        if self.cal_t_pool is not None or self.cal_t_w is not None:
++            if self.cal_aux_set is None:
++                raise ValueError('Dual-Cal termination cal requires online probe mode (cal_aux_set)')
++            if not isinstance(self.cal_t_pool, str) or not self.cal_t_pool.strip():
++                raise ValueError('cal_t_pool must be a nonempty path')
++            if self.cal_t_w is None or not 0.0 < float(self.cal_t_w) <= 1.0:
++                raise ValueError('cal_t_w must lie in (0, 1]')
++            if int(self.cal_t_cls) < 1 or int(self.cal_t_ap) < 1:
++                raise ValueError('cal_t_cls and cal_t_ap must be positive')
++            if self.cal_t_op not in ('op_a', 'op_e'):
++                raise ValueError('cal_t_op must be op_a or op_e')
++        if self.cal_tau is not None:
++            if not float(self.cal_tau) > 0.0:
++                raise ValueError('cal_tau must be positive')
++            if not float(self.alpha) > 0.0:
++                raise ValueError('cal_tau requires positive alpha')
++            if any(x is not None for x in (self.cal_q, self.cal_g1, self.cal_g2, self.cal_t_w)):
++                raise ValueError('cal_tau cannot be combined with entropy gates, g1/tangent, or term cal')
++        if self.lr_scheduler not in ('constant', 'cosine'):
++            raise ValueError('lr_scheduler must be constant or cosine')
++        if self.min_lr_ratio is not None:
++            if self.lr_scheduler != 'cosine' or not 0.0 <= float(self.min_lr_ratio) <= 1.0:
++                raise ValueError('min_lr_ratio requires cosine lr_scheduler and a value in [0, 1]')
+         if not 0 < self.learning_rate < 1:raise ValueError('Invalid learning rate')
+         if self.score_max_model_len <= 1024 + self.max_response_length:
+             raise ValueError('Leave room for teacher retokenization and one completion token')
+@@ -145,6 +281,14 @@
+ 
+ def build_verl_plan(experiment, settings=None, loss=None):
+     settings, loss = settings or VerlSettings(), loss or TrainingLossConfig.from_experiment(experiment)
++    from rt_core.engine.batch_cal import (
++        BANK_PROTO_ID, AUX_PROTO_ID, PROTOCOL, load_segment_vectors, load_reference_vectors,
++        load_proj_axes_multi, load_aux_items, load_aux_ref_pools_multi,
++        load_ref_records, load_local_vec, ref_records_path, reference_sampling, reference_text,
++    )
++
++    if loss.loss_type not in ('loss_a', 'loss_b', 'loss_c'):
++        raise ValueError('Mode-B uses loss_a, loss_b, or loss_c loss')
+     dedicated = settings.teacher_gpu is not None
+     shared_four = settings.gpu_profile == SHARED_A100_3X3090_GPU_PROFILE
+     if (dedicated or shared_four) and loss.loss_type != 'loss_a':
+@@ -171,6 +315,121 @@
+     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+               for p in inputs}
+     deployment = asdict(settings)
++    if settings.cal_bank is not None:
++        cf_layers = list(settings.cal_layers) if settings.cal_layers is not None else [settings.layer_id]
++        _, cf_sha = load_reference_vectors(settings.cal_bank, layers=cf_layers)
++        hashes[settings.cal_bank] = cf_sha
++        sv_protocol = BANK_PROTO_ID
++        cf_meta = {
++            'path': settings.cal_bank, 'sha256': cf_sha,
++            'layers': cf_layers, 'variant': settings.cal_var,
++        }
++        if settings.cal_w2 is not None:
++            cf_meta['cal_w2_val'] = float(settings.cal_w2)
++        if settings.cal_ap_pref is not None:
++            cf_meta['apply_prefix_tokens'] = int(settings.cal_ap_pref)
++        if settings.cal_q is not None:
++            cf_meta['apply_low_entropy_quantile'] = float(settings.cal_q)
++        if settings.cal_prot:
++            cf_meta['protect_math_tokens'] = True
++        if settings.cal_g1 is not None:
++            cf_meta['cal_g1_val'] = float(settings.cal_g1)
++        if settings.cal_g2 is not None:
++            cf_meta['cal_g2_val'] = float(settings.cal_g2)
++            cf_meta['cal_ef_val'] = float(settings.cal_ef)
++        if settings.cal_layer_ws is not None:
++            cf_meta['layer_alphas'] = [float(x) for x in settings.cal_layer_ws]
++        if settings.cal_tau is not None:
++            cf_meta['p_tau'] = float(settings.cal_tau)
++        reference = {'cal_bank': cf_meta}
++        reference_phase = 'frozen_clean64_bank_lookup'
++    elif settings.cal_aux_set is not None:
++        probe_items, probe_sha = load_aux_items(settings.cal_aux_set)
++        probe_layers = list(settings.cal_layers) if settings.cal_layers is not None else [settings.layer_id]
++        teacher_pools_by_layer, pool_sha = load_aux_ref_pools_multi(settings.cal_aux_pool, layers=probe_layers)
++        for layer in probe_layers:
++            missing_probe = [item['id'] for item in probe_items if item['id'] not in teacher_pools_by_layer[layer]]
++            if missing_probe:
++                raise ValueError(f'Probe teacher pools missing {len(missing_probe)} probe questions at layer {layer}')
++        hashes[settings.cal_aux_set] = probe_sha
++        hashes[settings.cal_aux_pool] = pool_sha
++        sv_protocol = AUX_PROTO_ID
++        probe_meta = {
++            'probe_set': settings.cal_aux_set, 'probe_set_sha256': probe_sha,
++            'teacher_pools': settings.cal_aux_pool, 'teacher_pools_sha256': pool_sha,
++            'ema_beta': float(settings.cal_ema), 'probe_count': len(probe_items),
++            'prefix_tokens': settings.cal_pref,
++        }
++        if settings.cal_layers is not None:
++            probe_meta['layers'] = probe_layers
++        if settings.cal_layer_ws is not None:
++            probe_meta['layer_alphas'] = [float(x) for x in settings.cal_layer_ws]
++        if settings.cal_ap_pref is not None:
++            probe_meta['apply_prefix_tokens'] = int(settings.cal_ap_pref)
++        if settings.cal_q is not None:
++            probe_meta['apply_low_entropy_quantile'] = float(settings.cal_q)
++        if settings.cal_prot:
++            probe_meta['protect_math_tokens'] = True
++        if settings.cal_g1 is not None:
++            probe_meta['cal_g1_val'] = float(settings.cal_g1)
++        if settings.cal_g2 is not None:
++            probe_meta['cal_g2_val'] = float(settings.cal_g2)
++            probe_meta['cal_ef_val'] = float(settings.cal_ef)
++        if settings.cal_axes is not None:
++            _, orth_sha = load_proj_axes_multi(settings.cal_axes, layers=probe_layers)
++            hashes[settings.cal_axes] = orth_sha
++            probe_meta['cal_axes_val'] = settings.cal_axes
++            probe_meta['cal_axes_val_sha256'] = orth_sha
++        if settings.cal_seg_bank is not None:
++            _, eqd_sha = load_segment_vectors(settings.cal_seg_bank, layers=probe_layers)
++            hashes[settings.cal_seg_bank] = eqd_sha
++            probe_meta['cal_seg_bank_val'] = settings.cal_seg_bank
++            probe_meta['seg_bank_sha256'] = eqd_sha
++            probe_meta['cal_w2_val'] = float(settings.cal_w2)
++            probe_meta['cal_seg_pos_val'] = int(settings.cal_seg_pos)
++        if settings.cal_t_pool is not None:
++            term_pools_by_layer, term_pool_sha = load_aux_ref_pools_multi(settings.cal_t_pool, layers=probe_layers)
++            for layer in probe_layers:
++                missing_term = [item['id'] for item in probe_items if item['id'] not in term_pools_by_layer[layer]]
++                if missing_term:
++                    raise ValueError(f'Term teacher pools missing {len(missing_term)} probe questions at layer {layer}')
++            hashes[settings.cal_t_pool] = term_pool_sha
++            probe_meta['term_teacher_pools'] = settings.cal_t_pool
++            probe_meta['term_teacher_pools_sha256'] = term_pool_sha
++            probe_meta['term_closing_tokens'] = int(settings.cal_t_cls)
++            probe_meta['term_apply_tokens'] = int(settings.cal_t_ap)
++            probe_meta['term_alpha'] = float(settings.cal_t_w)
++            probe_meta['term_operator'] = str(settings.cal_t_op)
++        if settings.cal_tau is not None:
++            probe_meta['p_tau'] = float(settings.cal_tau)
++        reference = {'cal_aux': probe_meta}
++        reference_phase = 'fused_clean_probe_generation'
++    else:
++        sv_protocol = PROTOCOL
++        reference_path = ref_records_path(experiment, settings.reference_max_tokens)
++        if reference_path is None:
++            limit = settings.reference_max_tokens or min(settings.cal_max_ctx, settings.max_response_length)
++            deployment['reference_max_tokens'] = limit
++            reference = {'cal_ref_sampling': reference_sampling(experiment, limit)}
++            reference_phase = 'teacher_reference_generation'
++        else:
++            rollouts, sha256, model_id = load_ref_records(reference_path)
++            for row in original:
++                reference_text(rollouts, row['id'], row['question'])
++            hashes[reference_path] = sha256
++            reference = {'cal_ref_records': {'path': reference_path, 'sha256': sha256, 'model_content_id': model_id}}
++            reference_phase = 'teacher_reference_lookup'
++    if settings.cal_loc_vec is not None:
++        _, student_sv_sha = load_local_vec(
++            settings.cal_loc_vec, layer=settings.cal_loc_layer,
++            operator=settings.operator, alpha=settings.cal_loc_w)
++        hashes[settings.cal_loc_vec] = student_sv_sha
++        reference['cal_local'] = {
++            'path': settings.cal_loc_vec, 'sha256': student_sv_sha,
++            'layer': int(settings.cal_loc_layer), 'alpha': float(settings.cal_loc_w),
++        }
++    if settings.cal_anc is not None and float(settings.cal_anc) > 0.0:
++        reference['cal_anc_meta'] = {'coef': float(settings.cal_anc)}
+     evaluation_length = deployment.pop('evaluation_max_response_length')
+     if settings.monitor_evaluation:
+         deployment['evaluation_max_response_length'] = evaluation_length or settings.max_response_length
+@@ -209,6 +468,7 @@
+             'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
+             'training_ids_sha256':digest(ids),'question_source_sha256':hashes[str(questions.relative_to(ROOT))],
+             'automatic_evaluation': settings.monitor_evaluation, 'cal_role': 'teacher', 'direction': 'S-T',
++            'cal_mode': 'mode_b', 'cal_proto': sv_protocol, **reference,
+             'granularity': 'global', 'gate': 'all', 'strength_policy': 'fixed',
+             'act_gen_cal': False, 'act_train_cal': False,
+             'request_seed_policy': SEED_POLICY,
+@@ -222,7 +482,9 @@
+             'checkpoint_retention':settings.checkpoint_retention,
+             'resource_mode':resource_mode,
+             'gpu_admission':'single_admission_for_whole_pool',
+-            'phase_order':['student_rollout','student_rollout_logprob_reuse','frozen_scoring','student_update'],
++            'phase_order':(['student_rollout',reference_phase,'ph_cal_score','student_update']
++                           if settings.cal_bank is not None
++                           else ['student_rollout',reference_phase,'ph_cal_cap','ph_cal_score','student_update']),
+             'on_policy': {'ppo_epochs': 1, 'optimizer_steps_per_rollout_batch': 1,
+                           'rollout_n': settings.rollout_n, **student_sampling(deployment),
+                           'sampling_matches_raw_model': False},
+@@ -252,7 +514,8 @@
+                *Path(__file__).resolve().parent.glob('*.yaml'), ROOT/'src/rt_core/span_align.py',
+                ROOT/'src/rt_core/score_backend.py', ROOT/'src/rt_core/backend_worker.py',
+                ROOT/'scripts/gpu_dispatch.py', ROOT/'src/rt_core/gen_policy.py',
+-               ROOT/'src/rt_core/retain_policy.py']
++               ROOT/'src/rt_core/retain_policy.py', ROOT/'src/rt_core/seq_encode.py',
++               ROOT/'src/rt_core/act_capture.py', ROOT/'src/rt_core/task_data.py']
+     from rt_core.engine.base_defaults import provenance
+     plan['base_defaults']=provenance()
+     if settings.gpu_profile in MIXED_GPU_PROFILES:
+@@ -428,6 +691,11 @@
+         overrides['actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling'] = False
+     if s.get('actor_activation_offload') is False:
+         overrides['actor_rollout_ref.model.enable_activation_offload'] = False
++    if s.get('lr_scheduler', 'constant') == 'cosine':
++        overrides['actor_rollout_ref.actor.optim.lr_scheduler_type'] = 'cosine'
++        overrides['actor_rollout_ref.actor.optim.total_training_steps'] = s['total_steps']
++        if s.get('min_lr_ratio') is not None:
++            overrides['actor_rollout_ref.actor.optim.min_lr_ratio'] = float(s['min_lr_ratio'])
+     if s['monitor_evaluation'] and plan.get('automatic_evaluation', True):
+         if response_width > training_length:
+ 
+--- a/src/rt_core/engine/train_loop.py
++++ b/src/rt_core/engine/train_loop.py
+@@ -70,6 +70,35 @@
+                 from rt_core.engine.eval_proto import gold_answers
+                 questions = ROOT / self.job_plan['input_data_dir'] / 'questions_source.json'
+                 self.p0_gold = {row['id']: row['gold'] for row in gold_answers(questions, ROOT / protocol['gold'])}
++            self._sv_train_gold = None
++            self._sv_teacher_passing_qids = None
++            if (self.job_plan.get('cal_mode') == 'mode_b'
++                    and not self.job_plan.get('cal_aux')
++                    and not self.job_plan.get('cal_bank')
++                    and self.job_plan['settings'].get('cal_ib_pos', True)
++                    and float(self.job_plan['settings'].get('alpha') or 0.0) > 0.0):
++                from rt_core.core_io import read_json
++                q_path = ROOT / self.job_plan['input_data_dir'] / 'questions_source.json'
++                if q_path.is_file():
++                    q_rows = read_json(q_path)
++                    self._sv_train_gold = {
++                        row['id']: str(row.get('answer', row.get('gold', '')) or '').strip()
++                        for row in q_rows
++                    }
++                    if ref_meta := self.job_plan.get('cal_ref_records'):
++                        from rt_core.engine.batch_cal import (
++                            filter_valid_refs, load_ref_records,
++                        )
++                        ref_rows, _, _, ref_health = load_ref_records(
++                            ref_meta['path'], expected_sha256=ref_meta['sha256'], return_health=True,
++                        )
++                        self._sv_teacher_passing_qids = filter_valid_refs(
++                            ref_rows, q_rows, reference_health=ref_health,
++                        )
++                        event(self.log_folder, 'ev_ref_chk',
++                              total_questions=len(q_rows),
++                              passing_teacher_questions=(len(self._sv_teacher_passing_qids)
++                                                         if self._sv_teacher_passing_qids is not None else len(q_rows)))
+             with phase(self.log_folder,'student_initial_offload'):
+                 self.actor_rollout_wg.to('cpu',model=True,optimizer=True,grad=True)
+ 
+@@ -84,6 +113,25 @@
+             expected=self.job_plan['settings']['train_batch_size']*self.job_plan['settings']['rollout_n']
+             if len(rows)!=expected:
+                 raise RuntimeError(f'Training rollout batch has {len(rows)} trajectories; expected {expected}')
++            low_ent_q = self.job_plan['settings'].get('cal_q')
++            if low_ent_q is not None:
++                from rt_core.engine.batch_cal import top_entropy_from_lp
++                topk_lps = batch.non_tensor_batch.get('response_topk_log_probs')
++                if topk_lps is None:
++                    raise ValueError('Low-entropy SV gating requires response_topk_log_probs from student rollout')
++            for idx_r, row in enumerate(rows):
++                row['cal_step_idx'] = self.global_steps
++                if low_ent_q is not None:
++                    row['_student_h16'] = top_entropy_from_lp(topk_lps[idx_r])
++            if getattr(self, '_sv_train_gold', None):
++                from rt_core.engine.batch_cal import check_batch_outputs
++                with phase(self.log_folder, 'ph_batch_chk', step=self.global_steps):
++                    grade_stats = check_batch_outputs(
++                        rows, self.scorer.codecs['student'].tokenizer,
++                        self.scorer.codecs['student'].eos, self._sv_train_gold,
++                        teacher_passing_qids=getattr(self, '_sv_teacher_passing_qids', None),
++                    )
++                event(self.log_folder, 'ev_batch_chk', step=self.global_steps, **grade_stats)
+             with phase(self.log_folder,'teacher_scoring_phase',step=self.global_steps,trajectories=len(rows)):
+                 with self.handover.frozen_scoring():scored=self.scorer.score(rows)
+             diag_metrics={}
+@@ -97,6 +145,11 @@
+                     masks, counts = training_masks(batch, rows, scored, self.scorer.codecs['student'],
+                                                     self.p0_gold, protocol['alignment'])
+                 event(self.log_folder, 'ev_roll_chk', step=self.global_steps, **counts)
++            elif self.job_plan['settings'].get('mask_tail_rep'):
++                from rt_core.engine.batch_cal import build_tail_masks
++                masks, rep_stats = build_tail_masks(
++                    batch.batch['response_mask'], rows, self.scorer.codecs['student'].eos)
++                event(self.log_folder, 'ev_tail_mask', step=self.global_steps, **rep_stats)
+             attach_advantages(batch,scored,TrainingLossConfig(**self.job_plan['training_loss']), training_masks=masks)
+             self.handover.require_student()
+             with phase(self.log_folder,'student_update',step=self.global_steps,
+@@ -119,9 +172,10 @@
+             if self.job_plan.get('run_purpose')=='formal_training' and self.global_steps==self.job_plan.get('resume_source',{}).get('step',0)+1:
+                 atomic_json(ROOT/self.job_plan['output']/'meta/accept_rt.json',{
+                     'status':'passed','plan_binding':self.job_plan['binding'],'actual_step':self.global_steps,
+-                    'trajectories':trajectories,'loss_type':'loss_a','resource_mode':self.job_plan['resource_mode'],
++                    'trajectories':trajectories,'loss_type':self.job_plan['training_loss']['loss_type'],'resource_mode':self.job_plan['resource_mode'],
+                     'student_logprob_source':STUDENT_LOGPROB_SOURCE,
+-                    'validation_scope':'full-batch generation, scoring, handover and finite optimizer update',
++                    'cal_mode':'mode_b',
++                    'validation_scope':'full-batch generation, dynamic SV, scoring, handover and finite optimizer update',
+                     'numeric_equivalence':'not_claimed; rollout/actor discrepancy logged per step'})
+             self.scorer.release_batch(self.global_steps)
+ 
