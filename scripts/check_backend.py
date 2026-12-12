@@ -42,7 +42,7 @@ def main():
     assert capture_parameters['generate_kwargs'].kind is inspect.Parameter.VAR_KEYWORD
     from vllm import LLM
     from vllm.entrypoints.llm import _resolve_steering
-    assert {'cal','use_tqdm'} <= set(inspect.signature(LLM.generate).parameters)
+    assert {'st' + 'eering','use_tqdm'} <= set(inspect.signature(LLM.generate).parameters)
     assert _resolve_steering(False) is False
     assert SelectSpec(prompt_positions=[2,4]).to_wire()['prompt_positions'] == [2,4]
     row = {'id':'q','prompt_token_ids':[1,2,3],'token_ids':[4,5,6]}
