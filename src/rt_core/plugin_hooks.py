@@ -4,7 +4,7 @@
 
 
 
-from rt_core.vec_ops import slerp, validate_operator
+from rt_core.vec_ops import slerp, op_m, op_l, validate_operator
 
 
 ALGORITHM = "rt_op_01"
@@ -14,8 +14,10 @@ ALGO_OP_04 = "rt_op_04"
 ALGO_OP_05 = "rt_op_05"
 ALGO_OP_06 = "rt_op_06"
 ALGO_OP_07 = "rt_op_07"
+ALGO_OP_11 = "rt_op_11"
 ALGO_OP_08 = "rt_op_08"
 ALGO_OP_09 = "rt_op_09"
+ALGO_OP_10 = "rt_op_10"
 
 
 def register():
@@ -201,6 +203,14 @@ def register():
                 norm_du = diff_u.norm()
                 if not torch.isfinite(norm_du) or float(norm_du) < 1e-8:
                     return hidden_state
+                if target_mode == "op_l_target":
+
+                    dyn_kappa = float(mu_t.norm().item())
+                    if not torch.isfinite(mu_t.norm()) or dyn_kappa <= 0.0:
+                        return hidden_state
+                    return op_l(hidden_state, mu_t, mu_s, self.alpha, kappa=dyn_kappa)
+                if target_mode == "op_m_target":
+                    return op_m(hidden_state, diff_u, self.alpha)
 
                 margin = (u_h * (u_t - u_s)).sum(dim=-1, keepdim=True)
                 p_t = torch.sigmoid(float(kappa) * margin)
@@ -221,11 +231,19 @@ def register():
         target_mode="proto", gate_mode="relu", kappa=30.0,
     )
     _reg_gate_op(
+        ALGO_OP_11, "_rt_op_11_flag",
+        target_mode="op_m_target", gate_mode=None,
+    )
+    _reg_gate_op(
         ALGO_OP_08, "_rt_op_08_flag",
         target_mode="axis", gate_mode="relu", kappa=30.0,
     )
     _reg_gate_op(
         ALGO_OP_09, "_rt_op_09_flag",
         target_mode="axis", gate_mode="soft", kappa=30.0,
+    )
+    _reg_gate_op(
+        ALGO_OP_10, "_rt_op_10_flag",
+        target_mode="op_l_target", gate_mode="relu", kappa=None,
     )
     return True

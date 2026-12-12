@@ -209,7 +209,7 @@ def validate_formal_plan(plan):
     validate_plan(plan);s=plan['settings']
     if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
             or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
-            or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
+            or plan.get('data_policy')!='all_train' or plan.get('train_questions',0)<1024 or plan.get('train_questions',0)%s['train_batch_size']!=0
             or plan['training_loss']['loss_type']!='loss_a'):
         raise ValueError('Fresh formal start requires the authorized 1024-question pool, at most 64 steps and batch32 x4 RT recipe')
 

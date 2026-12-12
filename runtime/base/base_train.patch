@@ -149,7 +149,7 @@
 @@ -236,8 +237,39 @@
      if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
              or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
-             or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
+             or plan.get('data_policy')!='all_train' or plan.get('train_questions',0)<1024 or plan.get('train_questions',0)%s['train_batch_size']!=0
 -            or plan['training_loss']['loss_type']!='loss_a'):
 +            or plan['training_loss']['loss_type'] not in ('loss_a', 'loss_b', 'loss_c')
 +            or plan.get('ref_cal_enabled') is not False or s['alpha'] != 0 or s['vec_file'] is not None):
@@ -308,7 +308,7 @@
      else:
 @@ -208,8 +221,10 @@
              'tokenizer_paths': experiment['tokenizer_paths'], 'seed': 42, 'input_sha256': hashes,
-             'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
+             'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':len(ids),
              'training_ids_sha256':digest(ids),'question_source_sha256':hashes[str(questions.relative_to(ROOT))],
 -            'automatic_evaluation': settings.monitor_evaluation, 'cal_role': 'teacher', 'direction': 'S-T',
 -            'granularity': 'global', 'gate': 'all', 'strength_policy': 'fixed',

@@ -18,7 +18,9 @@ from rt_core.plugin_hooks import (
     ALGO_OP_05,
     ALGO_OP_03,
     ALGO_OP_02,
+    ALGO_OP_11,
     ALGO_OP_08,
+    ALGO_OP_10,
     ALGO_OP_07,
     ALGO_OP_09,
     ALGO_OP_04,
@@ -33,8 +35,10 @@ _CONCEPT_PAIR_ALGOS = {
     "op_g": ALGO_OP_05,
     "op_h": ALGO_OP_06,
     "op_i": ALGO_OP_07,
+    "op_m": ALGO_OP_11,
     "op_j": ALGO_OP_08,
     "op_k": ALGO_OP_09,
+    "op_l": ALGO_OP_10,
 }
 
 
@@ -159,7 +163,8 @@ def engine_options(*,batch_invariant=False,multi_vector=False):
     opts = {"enable_steer_vector":True,"steer_algorithms": [
         "direct", ALGORITHM, ALGO_OP_02, ALGO_OP_03,
         ALGO_OP_04, ALGO_OP_05, ALGO_OP_06,
-        ALGO_OP_07, ALGO_OP_08, ALGO_OP_09,
+        ALGO_OP_11, ALGO_OP_07, ALGO_OP_08, ALGO_OP_09,
+        ALGO_OP_10,
     ], "steer_graph_mode": "split",
             "enable_prefix_caching": False}
     if multi_vector:

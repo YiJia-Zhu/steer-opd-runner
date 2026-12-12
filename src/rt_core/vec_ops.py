@@ -13,7 +13,9 @@ _UNIT_OPERATORS = (
     "op_h",
     "op_i",
     "op_j",
+    "op_m",
     "op_k",
+    "op_l",
 )
 
 
@@ -22,6 +24,75 @@ def validate_operator(operator, strength):
         raise ValueError("Unknown transform operator")
     if isinstance(strength, bool) or not math.isfinite(strength) or strength < 0 or (operator in _UNIT_OPERATORS and strength > 1):
         raise ValueError("OpA alpha must be in [0,1]; additive strength must be nonnegative")
+
+
+def op_m(hidden, axis, beta):
+    ""
+
+
+
+
+    validate_operator("op_m", beta)
+    if beta == 0:
+        return hidden
+    dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+    eps = torch.finfo(dtype).eps
+    h = hidden.to(dtype)
+    axis = axis.to(h)
+    axis_norm = axis.norm(dim=-1, keepdim=True)
+    v = axis / axis_norm.clamp_min(eps)
+    norm = h.norm(dim=-1, keepdim=True)
+    x = h / norm.clamp_min(eps)
+    z = (x * v).sum(dim=-1, keepdim=True).clamp(-1, 1)
+    residual = x - z * v
+    length = residual.norm(dim=-1, keepdim=True)
+    new_z = z * (1 - beta)
+    new_length = (1 - new_z.square()).clamp_min(0).sqrt()
+    moved = norm * (new_z * v + residual * (new_length / length.clamp_min(eps)))
+    active = (z < 0) & (axis_norm > eps) & (norm > eps) & (length > eps)
+    return torch.where(active, moved, h).to(hidden.dtype)
+
+
+def op_l(hidden, mu_t, mu_s, alpha, kappa=30.0):
+    ""
+
+
+
+
+
+
+
+    validate_operator("op_l", alpha)
+    if isinstance(kappa, bool) or not math.isfinite(kappa) or kappa < 0:
+        raise ValueError("OpL gain must be finite and nonnegative")
+    if alpha == 0 or kappa == 0:
+        return hidden
+    dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+    eps = torch.finfo(dtype).eps
+    h = hidden.to(dtype)
+    t = mu_t.to(device=h.device, dtype=dtype)
+    s = mu_s.to(device=h.device, dtype=dtype)
+    tn, sn = t.norm(), s.norm()
+    if not torch.isfinite(tn) or not torch.isfinite(sn) or float(tn) <= eps or float(sn) <= eps:
+        return hidden
+    u_t = t / tn
+    u_s = s / sn
+    chord = u_s - u_t
+    chord_norm = chord.norm()
+    if not torch.isfinite(chord_norm) or float(chord_norm) < 1e-8:
+        return hidden
+    axis = chord / chord_norm
+    theta = 2.0 * torch.atan2(chord_norm, (u_s + u_t).norm())
+    h_norm = h.norm(dim=-1, keepdim=True)
+    valid_h = h_norm > eps
+    u_h = h / h_norm.clamp_min(eps)
+    margin = (u_h * (-chord)).sum(dim=-1, keepdim=True)
+    p_t = torch.sigmoid(float(kappa) * margin)
+    w = (2.0 * p_t - 1.0).clamp_min(0.0)
+    phi = torch.acos((u_h * axis).sum(dim=-1, keepdim=True).clamp(-1.0, 1.0))
+    fraction = (float(alpha) * w * theta / phi.clamp_min(eps)).clamp(0.0, 1.0)
+    fraction = torch.where(valid_h & (w > 0), fraction, torch.zeros_like(fraction))
+    return slerp(hidden, axis, fraction)
 
 
 def slerp(hidden, direction, alpha):
@@ -74,6 +145,8 @@ def transform(hidden, vector, strength=1.0, operator="op_b"):
     validate_operator(operator, strength)
     if strength == 0:
         return hidden
+    if operator == "op_m":
+        return op_m(hidden, vector, strength)
     if operator == "op_a":
         return slerp(hidden, vector, strength)
     return hidden + vector.to(hidden) * strength

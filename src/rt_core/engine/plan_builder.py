@@ -120,7 +120,7 @@ class VerlSettings:
             excluded=gpu_ids(self.student_rollout_exclude_gpus)
             if not set(excluded) < set(pool):
                 raise ValueError('Rollout exclusions must leave at least one admitted student GPU serving requests')
-        if self.train_batch_size > 1024:raise ValueError('Training batch exceeds the unified 1024-question pool')
+        if self.train_batch_size < 1:raise ValueError('Positive training batch required')
         if self.train_batch_size < len(pool) or self.train_batch_size % len(pool):
             raise ValueError('Global training batch must divide evenly across student FSDP ranks')
         if min(self.total_steps, self.micro_batch_size, self.max_response_length, self.save_freq) < 1:
@@ -152,13 +152,13 @@ def build_verl_plan(experiment, settings=None, loss=None):
     base = training_output_dir(experiment,settings.run_name,PAIR)
     source = Path(experiment.get('training_input_data_dir',experiment.get('data_dir', experiment.get('input_data_dir'))))
     single_gpu = settings.gpu_profile == SINGLE_GPU_PROFILE
-    if single_gpu and source == Path(DEFAULT_DATA):
+    if source == Path(DEFAULT_DATA) and (single_gpu or not (ROOT / source / 'questions_source.json').exists()):
         source = Path(PACKAGED_DATA)
     questions = ROOT / source / 'questions_source.json'
     original = read_json(questions)
     ids=[q['id'] for q in original]
-    if len(original)!=1024 or len(set(ids))!=1024:
-        raise ValueError('Use the complete frozen 1024-question training pool with unique IDs')
+    if not original or len(set(ids))!=len(original) or len(original)<settings.train_batch_size:
+        raise ValueError('Use a nonempty frozen training pool with unique IDs covering at least one batch')
     if len(original)%settings.train_batch_size:
         raise ValueError('Training batch must divide the full question pool; never drop tail questions')
     inputs=[questions]
@@ -206,7 +206,7 @@ def build_verl_plan(experiment, settings=None, loss=None):
             'verl_source': VERL_SOURCE, 'output': str(base), 'settings': deployment,
             'training_loss': asdict(loss), 'student': experiment['student'], 'teacher': experiment['teacher'],
             'tokenizer_paths': experiment['tokenizer_paths'], 'seed': 42, 'input_sha256': hashes,
-            'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
+            'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':len(ids),
             'training_ids_sha256':digest(ids),'question_source_sha256':hashes[str(questions.relative_to(ROOT))],
             'automatic_evaluation': settings.monitor_evaluation, 'cal_role': 'teacher', 'direction': 'S-T',
             'granularity': 'global', 'gate': 'all', 'strength_policy': 'fixed',

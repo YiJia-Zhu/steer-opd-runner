@@ -39,11 +39,11 @@
      questions = ROOT / source / 'questions_source.json'
      original = read_json(questions)
      ids=[q['id'] for q in original]
--    if len(original)!=1024 or len(set(ids))!=1024:
--        raise ValueError('Use the complete frozen 1024-question training pool with unique IDs')
+-    if not original or len(set(ids))!=len(original) or len(original)<settings.train_batch_size:
+-        raise ValueError('Use a nonempty frozen training pool with unique IDs covering at least one batch')
 +    filtered_quick = experiment.get('schedule') == 'fast' and experiment.get('filtered_training') is True
-+    if len(set(ids)) != len(ids) or (not filtered_quick and len(ids) != 1024):
-+        raise ValueError('Use the complete frozen 1024-question pool or a filtered quick pool with unique IDs')
++    if not original or len(set(ids)) != len(ids) or len(ids) < settings.train_batch_size:
++        raise ValueError('Use a nonempty frozen training pool with unique IDs covering at least one batch')
 +    if filtered_quick and len(ids) < settings.train_batch_size * settings.total_steps:
 +        raise ValueError('Filtered quick training requires enough unique questions for both steps')
      if len(original)%settings.train_batch_size:
@@ -56,9 +56,6 @@
 +        if experiment.get('gpu', {}).get('teacher_memory') is not None:
 +            deployment['teacher_memory'] = float(experiment['gpu']['teacher_memory'])
      if dedicated:
-@@ -209,1 +214,1 @@
--            'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
-+            'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':len(ids),
 @@ -257,3 +262,7 @@
      plan['base_defaults']=provenance()
 +    plan['base_defaults']['adaptations'].update(
@@ -101,7 +98,7 @@
 @@ -236,3 +237,4 @@
 -    if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
 -            or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
--            or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
+-            or plan.get('data_policy')!='all_train' or plan.get('train_questions',0)<1024 or plan.get('train_questions',0)%s['train_batch_size']!=0
 +    if (plan.get('run_purpose')!='quick_training' or s['total_steps'] not in (2, 4, 6, 8)
 +            or s['rollout_n']!=4 or not s['monitor_evaluation']
 +            or plan.get('data_policy')!='all_train' or plan.get('train_questions', 0) < s['total_steps'] * s['train_batch_size']

@@ -240,7 +240,7 @@
 -    from rt_core.score_batch import candidate_vectors
 +    from rt_core.score_backend import fixed_prefix_scores,build_multi_spec,build_spec
 +    from rt_core.engine.batch_cal import (
-+        build_span_mask, build_tail_mask, collect_pair_states,
++        build_span_mask, build_tail_mask, collect_pair_states, compute_op_m_scale,
 +        collect_aux_states_multi, collect_aux_states_dual, compute_batch_state,
 +        compute_aux_state_multi, select_reference_vectors, generate_references, group_rollouts,
 +        is_seq_aux_pools, load_segment_vectors, load_reference_vectors,
@@ -251,7 +251,7 @@
      from rt_core.engine.score_prep import validate_assets
      from rt_core.engine.idle_engine import create_sleep_engine,FrozenEngineResidency
      assets=validate_assets(plan)
-@@ -59,18 +67,65 @@
+@@ -59,18 +67,66 @@
      teacher_tp1 = role == 'teacher' and scorer_tp(s, role) == 1
      logs=ROOT/plan['output']/'logs'
      startup_seconds=scorer_startup_seconds(plan,role)
@@ -289,6 +289,7 @@
 +        ema_directions = {}
 +        ema_term_directions = {}
 +        inbatch_teacher_mean_cache = {}
++        inbatch_teacher_unit_cache = {}
 +        inbatch_teacher_passing_qids = None
 +        last_inbatch_direction = None
 +        probe_layers = [s['layer_id']]
@@ -325,13 +326,14 @@
      with phase(logs,f'{role}_initial_sleep',idle_state=residency.idle_state):residency.sleep()
      atomic_json(folder/('ready_'+role+'.json'),{'status':'ready','state':residency.state,'pid':os.getpid(),'plan_binding':plan['binding']})
      previous=None;pending=None
-@@ -99,12 +154,281 @@
+@@ -99,12 +155,290 @@
                  if any(len(r['prompt_token_ids'])+len(r['token_ids'])+1>s['score_max_model_len'] for r in rows):
                      raise ValueError('Native scoring context exceeded; never truncate a student trajectory silently')
                  usable=[i for i,r in enumerate(rows) if r['token_ids']];active=[rows[i] for i in usable]
 -                specs=[build_spec(r,[True]*len(r['token_ids']),vectors,operator=s['operator'],alpha=s['alpha'])
 -                       if role=='teacher' else False for r in active]
 +                vectors = {}
++                effective_alpha = s['alpha']
 +                vectors_by_qid = {}
 +                term_vectors = {}
 +                bicomp_second = None
@@ -403,17 +405,22 @@
 +                                references = [reference_text(reference_rows, group[0]['question_id'], group[0]['question'])
 +                                              for group in groups]
 +                        positive_only = bool(s.get('cal_ib_pos', True))
++                        need_units = s['operator'] == 'op_l'
 +                        with phase(logs, 'ph_cal_read', step=step, trajectories=len(rows),
 +                                   references=len(references), positive_only=positive_only):
-+                            paired = collect_pair_states(
++                            captured = collect_pair_states(
 +                                engine, codec.tokenizer, student_tokenizer, groups, references,
 +                                layer=s['layer_id'], hidden_size=hidden_size,
 +                                max_context_len=s['cal_max_ctx'],
 +                                prefix_tokens=s.get('cal_pref'),
 +                                positive_only=positive_only,
++                                strict_positive=s['operator'] == 'op_m',
 +                                teacher_passing_qids=inbatch_teacher_passing_qids if positive_only else None,
 +                                teacher_mean_cache=inbatch_teacher_mean_cache if reference_rows is not None else None,
++                                return_token_units=need_units,
++                                teacher_unit_cache=inbatch_teacher_unit_cache if (reference_rows is not None and need_units) else None,
 +                            )
++                        paired, paired_units = captured if need_units else (captured, None)
 +                        if s.get('cal_per_item'):
 +                            vectors_by_qid, vectors, summary = compute_item_states(
 +                                groups, paired, layer=s['layer_id'],
@@ -422,7 +429,8 @@
 +                            vectors, summary = compute_batch_state(
 +                                paired, layer=s['layer_id'],
 +                                operator=s['operator'], alpha=s['alpha'],
-+                                prev_direction=last_inbatch_direction)
++                                prev_direction=last_inbatch_direction,
++                                paired_units=paired_units)
 +                            if summary.get('usable_questions', 0) > 0 and s['layer_id'] in vectors:
 +                                vec_val = vectors[s['layer_id']]
 +                                if isinstance(vec_val, tuple) and len(vec_val) == 2:
@@ -431,6 +439,8 @@
 +                                    valid_diffs = [torch.stack(m[:-1]).mean(0) - m[-1] for m in paired if m is not None]
 +                                    if valid_diffs:
 +                                        last_inbatch_direction = torch.stack(valid_diffs).mean(0)
++                        if s['operator'] == 'op_m':
++                            effective_alpha = compute_op_m_scale(plan, step, vectors, summary)
 +                        summary['positive_only'] = positive_only
 +                        if reference_rows is not None:
 +                            summary['teacher_mean_cache_size'] = len(inbatch_teacher_mean_cache)
@@ -536,7 +546,7 @@
 +                            specs.append(build_multi_spec(r, comps))
 +                    else:
 +                        specs = [build_spec(r, g, vectors_by_qid.get(r['question_id'], vectors),
-+                                            operator=s['operator'], alpha=s['alpha'])
++                                            operator=s['operator'], alpha=effective_alpha)
 +                                 for r, g in zip(active, row_gates, strict=True)]
 +                    if cal_g2_val is not None and float(cal_g2_val) > 0.0:
 +                        raw_tangent_specs = [False for _ in active]
@@ -609,7 +619,7 @@
                  if role=='teacher' and s.get('enable_diag'):
                      from rt_core.engine.diag_monitor import save_top16
                      top16=[{'ids':torch.empty((0,16),dtype=torch.int32),'logps':torch.empty((0,16)),
-@@ -115,11 +439,57 @@
+@@ -115,11 +449,57 @@
                          'plan_binding':plan['binding'],
                          'sha256':file_sha256(target/'top16.pt.gz'),'assets':assets,
                          'source_ids':request['source_ids']})
@@ -668,7 +678,7 @@
              pending=None
          time.sleep(.05)
  
-@@ -147,7 +517,7 @@
+@@ -147,7 +527,7 @@
      folder.mkdir(parents=True,exist_ok=True)
      lock=(folder/'service.lock').open('a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
      (folder/'stop.json').unlink(missing_ok=True)
@@ -892,7 +902,7 @@
 @@ -236,7 +236,7 @@
      if (plan.get('run_purpose')!='formal_training' or not 1<=s['total_steps']<=64
              or s['train_batch_size']!=32 or s['rollout_n']!=4 or not s['monitor_evaluation']
-             or plan.get('data_policy')!='all_train' or plan.get('train_questions')!=1024
+             or plan.get('data_policy')!='all_train' or plan.get('train_questions',0)<1024 or plan.get('train_questions',0)%s['train_batch_size']!=0
 -            or plan['training_loss']['loss_type']!='loss_a'):
 +            or plan['training_loss']['loss_type'] not in ('loss_a', 'loss_b', 'loss_c')):
          raise ValueError('Fresh formal start requires the authorized 1024-question pool, at most 64 steps and batch32 x4 RT recipe')
@@ -917,7 +927,7 @@
      parser.add_argument('--run-name');parser.add_argument('--layer-id',type=int,default=29)
      parser.add_argument('--out-root',help="")
 -    parser.add_argument('--operator',choices=['op_a','op_b'],default='op_a')
-+    parser.add_argument('--operator',choices=['op_a','op_b','op_e','op_i','op_j','op_k'],default='op_a')
++    parser.add_argument('--operator',choices=['op_a','op_b','op_e','op_i','op_j','op_k','op_l','op_m'],default='op_a')
      parser.add_argument('--alpha',type=float,default=.1);parser.add_argument('--vec-file')
 +    parser.add_argument('--cal-max-ctx', type=int, default=VerlSettings.cal_max_ctx,
 +                        help="")
@@ -1108,10 +1118,15 @@
      teacher_memory: float = 0.75
      reference_memory: float = 0.06
      anchor_memory: float = 0.18
-@@ -130,6 +166,106 @@
+@@ -130,6 +166,111 @@
              raise ValueError('Evaluation response length must be a positive integer')
          if not 0 <= self.layer_id < 40:raise ValueError('Invalid teacher block')
          validate_operator(self.operator, self.alpha)
++        if self.operator == 'op_m' and (
++                self.alpha != 1 or self.cal_aux_set or self.cal_bank or self.cal_per_item
++                or not self.cal_ib_pos or self.cal_layer_ws or self.cal_tau is not None
++                or self.cal_g1 is not None or self.cal_g2 is not None):
++            raise ValueError('OpM requires in-batch positive pairs and alpha=1')
 +        if self.vec_file is not None:
 +            raise ValueError('Mode-B does not accept a static SV bank')
 +        if not 1 < self.cal_max_ctx < self.score_max_model_len:
@@ -1215,7 +1230,7 @@
          if not 0 < self.learning_rate < 1:raise ValueError('Invalid learning rate')
          if self.score_max_model_len <= 1024 + self.max_response_length:
              raise ValueError('Leave room for teacher retokenization and one completion token')
-@@ -145,6 +281,14 @@
+@@ -145,6 +286,14 @@
  
  def build_verl_plan(experiment, settings=None, loss=None):
      settings, loss = settings or VerlSettings(), loss or TrainingLossConfig.from_experiment(experiment)
@@ -1230,7 +1245,7 @@
      dedicated = settings.teacher_gpu is not None
      shared_four = settings.gpu_profile == SHARED_A100_3X3090_GPU_PROFILE
      if (dedicated or shared_four) and loss.loss_type != 'loss_a':
-@@ -171,6 +315,121 @@
+@@ -171,6 +320,121 @@
      hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
                for p in inputs}
      deployment = asdict(settings)
@@ -1352,15 +1367,15 @@
      evaluation_length = deployment.pop('evaluation_max_response_length')
      if settings.monitor_evaluation:
          deployment['evaluation_max_response_length'] = evaluation_length or settings.max_response_length
-@@ -209,6 +468,7 @@
-             'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':1024,
+@@ -209,6 +473,7 @@
+             'input_data_dir': str(source), 'data_policy':'all_train','train_split':'all','train_questions':len(ids),
              'training_ids_sha256':digest(ids),'question_source_sha256':hashes[str(questions.relative_to(ROOT))],
              'automatic_evaluation': settings.monitor_evaluation, 'cal_role': 'teacher', 'direction': 'S-T',
 +            'cal_mode': 'mode_b', 'cal_proto': sv_protocol, **reference,
              'granularity': 'global', 'gate': 'all', 'strength_policy': 'fixed',
              'act_gen_cal': False, 'act_train_cal': False,
              'request_seed_policy': SEED_POLICY,
-@@ -222,7 +482,9 @@
+@@ -222,7 +487,9 @@
              'checkpoint_retention':settings.checkpoint_retention,
              'resource_mode':resource_mode,
              'gpu_admission':'single_admission_for_whole_pool',
@@ -1371,7 +1386,7 @@
              'on_policy': {'ppo_epochs': 1, 'optimizer_steps_per_rollout_batch': 1,
                            'rollout_n': settings.rollout_n, **student_sampling(deployment),
                            'sampling_matches_raw_model': False},
-@@ -252,7 +514,8 @@
+@@ -252,7 +519,8 @@
                 *Path(__file__).resolve().parent.glob('*.yaml'), ROOT/'src/rt_core/span_align.py',
                 ROOT/'src/rt_core/score_backend.py', ROOT/'src/rt_core/backend_worker.py',
                 ROOT/'scripts/gpu_dispatch.py', ROOT/'src/rt_core/gen_policy.py',
@@ -1381,7 +1396,7 @@
      from rt_core.engine.base_defaults import provenance
      plan['base_defaults']=provenance()
      if settings.gpu_profile in MIXED_GPU_PROFILES:
-@@ -428,6 +691,11 @@
+@@ -428,6 +696,11 @@
          overrides['actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling'] = False
      if s.get('actor_activation_offload') is False:
          overrides['actor_rollout_ref.model.enable_activation_offload'] = False
