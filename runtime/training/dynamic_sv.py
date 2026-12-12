@@ -655,7 +655,7 @@ def load_orth_axes_multi(path, *, layers, key='all', expected_sha256=None):
     return axes, sha256
 
 
-def load_eqdepth_disc_directions(path, *, layers, expected_sha256=None):
+def load_segment_vectors(path, *, layers, expected_sha256=None):
     """Load strictly equal-depth (0..min(L_S, L_T)) cross-family discourse-boundary unit vectors per layer."""
     layers = [int(l) for l in layers]
     if not layers or len(set(layers)) != len(layers):
@@ -682,7 +682,7 @@ def load_eqdepth_disc_directions(path, *, layers, expected_sha256=None):
     return out, sha256
 
 
-def orthogonalize_disc_directions(disc_by_layer, open_vecs_by_layer):
+def separate_segment_vectors(disc_by_layer, open_vecs_by_layer):
     """Gram-Schmidt project equal-depth v_disc_eq orthogonal to the current step's online v_open per layer."""
     out = {}
     for layer, v_disc in disc_by_layer.items():
@@ -947,7 +947,7 @@ def build_student_style_mask(alignment, teacher_style_gates):
     return mask
 
 
-def apply_zeroleak_sv_offload(teacher_signal, steered_mean, teacher_mean, valid_mask, style_mask, *, gamma):
+def adjust_token_scores(teacher_signal, steered_mean, teacher_mean, valid_mask, style_mask, *, gamma):
     """Zero-KV-leakage sign-preserving SV style offloading on style-gated spans only.
 
     Spans outside style_mask (all high-entropy reasoning forks, protected math tokens, and EOS)
@@ -969,7 +969,7 @@ def apply_zeroleak_sv_offload(teacher_signal, steered_mean, teacher_mean, valid_
     return out
 
 
-def apply_kv_steered_sv_tangent_calibration(
+def calibrate_token_scores(
     steered_signal, raw_teacher_mean, student_mean, valid_mask, style_mask, *, gamma, err_floor=2.0
 ):
     """KV-steered cross-family SV-tangent advantage calibration (arXiv:2610.40998 unified with V4-1b).
@@ -1011,7 +1011,7 @@ VALID_SV_VARIANTS = ('open', 'close', 'spta', 'disc', 'bicomp_bnd', 'bicomp_all'
 LATE_DISC_MIN_POSITION = 2560
 
 
-def load_frozen_crossfamily_bank(path, *, layers, expected_sha256=None):
+def load_reference_vectors(path, *, layers, expected_sha256=None):
     """Load pre-verified 64/64 clean paired (S0+ - T0+) cross-family bank (open, close, spta, disc)."""
     layers = [int(l) for l in layers]
     if not layers or len(set(layers)) != len(layers):
@@ -1090,7 +1090,7 @@ def apply_style_anchor_regularization(teacher_signal, student_tok_logps, anchor_
     return out
 
 
-def frozen_crossfamily_vectors(bank_by_layer, *, variant, operator, alpha, disc_alpha=None):
+def select_reference_vectors(bank_by_layer, *, variant, operator, alpha, disc_alpha=None):
     """Materialize single-component or bi-component steering vectors from a loaded frozen clean-64 bank."""
     if variant not in VALID_SV_VARIANTS:
         raise ValueError(f'Unknown frozen cross-family SV variant: {variant}')

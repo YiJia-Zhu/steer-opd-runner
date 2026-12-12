@@ -1,17 +1,19 @@
 {
   "method": "static",
   "schedule": "formal",
-  "run_name": "opd_n1024_static_json_v1_16k_single_gpu0_policy0",
+  "run_name": "runner_static_formal",
   "train_output_root": "outputs",
   "gpu": {
-    "ids": [0],
+    "ids": [
+      0
+    ],
     "profile": "single-gpu-shared",
     "split_a100_rollout": false,
     "wait_seconds": 3600
   },
   "training": {
     "loss": "traditional_opd",
-    "learning_rate": 1e-6,
+    "learning_rate": 1e-06,
     "total_steps": 64,
     "batch_size": 32,
     "rollouts_per_question": 4,
@@ -42,8 +44,15 @@
     "max_response_tokens": 16384,
     "before_training": true,
     "every": 16,
-    "benchmarks": {"MATH-500": 500, "AIME2025": 30},
+    "benchmarks": {
+      "MATH-500": 500,
+      "AIME2025": 30
+    },
     "samples_per_question": 1
   },
-  "checkpoint": {"archive_every": 8, "retention": "stepwise_latest_state_v1"}
+  "checkpoint": {
+    "archive_every": 8,
+    "retention": "stepwise_latest_state_v1"
+  },
+  "input_data_dir": "local/train"
 }

@@ -246,10 +246,10 @@ diff -ruN a/src/steer_opd/training/scorer_service.py b/src/steer_opd/training/sc
 +    from steer_opd.easysteer_static import fixed_prefix_scores,build_multi_spec,build_spec
 +    from steer_opd.training.dynamic_sv import (
 +        build_apply_gates, capture_answer_means, capture_probe_student_means_multi, direction_from_batch,
-+        direction_from_probe_multi, frozen_crossfamily_vectors, generate_references, group_rollouts,
-+        is_sequence_probe_pools, load_eqdepth_disc_directions, load_frozen_crossfamily_bank,
++        direction_from_probe_multi, select_reference_vectors, generate_references, group_rollouts,
++        is_sequence_probe_pools, load_segment_vectors, load_reference_vectors,
 +        load_orth_axes_multi, load_probe_teacher_pools_multi, load_reference_rollouts,
-+        load_student_sv_direction, orthogonalize_disc_directions,
++        load_student_sv_direction, separate_segment_vectors,
 +        per_question_directions_from_batch, reference_text,
 +    )
      from steer_opd.training.scoring import validate_assets
@@ -292,7 +292,7 @@ diff -ruN a/src/steer_opd/training/scorer_service.py b/src/steer_opd/training/sc
 +        probe_layers = [s['teacher_layer']]
 +        if cf_meta := plan.get('sv_frozen_bank'):
 +            probe_layers = list(cf_meta.get('layers') or [s['teacher_layer']])
-+            frozen_cf_bank, _ = load_frozen_crossfamily_bank(
++            frozen_cf_bank, _ = load_reference_vectors(
 +                cf_meta['path'], layers=probe_layers, expected_sha256=cf_meta['sha256'],
 +            )
 +        elif probe := plan.get('sv_probe'):
@@ -305,7 +305,7 @@ diff -ruN a/src/steer_opd/training/scorer_service.py b/src/steer_opd/training/sc
 +                    probe['orth_axes'], layers=probe_layers, expected_sha256=probe['orth_axes_sha256'],
 +                )
 +            if probe.get('eqdepth_disc_bank'):
-+                probe_eqdepth_disc, _ = load_eqdepth_disc_directions(
++                probe_eqdepth_disc, _ = load_segment_vectors(
 +                    probe['eqdepth_disc_bank'], layers=probe_layers, expected_sha256=probe['eqdepth_disc_sha256'],
 +                )
 +        elif reference := plan.get('sv_reference_rollouts'):
@@ -333,7 +333,7 @@ diff -ruN a/src/steer_opd/training/scorer_service.py b/src/steer_opd/training/sc
 +                if role == 'teacher' and float(s.get('alpha') or 0.0) > 0.0:
 +                    if frozen_cf_bank is not None:
 +                        step = int(rows[0]['dynamic_sv_step'])
-+                        vectors, bicomp_second, summary = frozen_crossfamily_vectors(
++                        vectors, bicomp_second, summary = select_reference_vectors(
 +                            frozen_cf_bank, variant=s.get('sv_variant', 'open'),
 +                            operator=s['operator'], alpha=s['alpha'], disc_alpha=s.get('sv_disc_alpha'),
 +                        )
@@ -359,7 +359,7 @@ diff -ruN a/src/steer_opd/training/scorer_service.py b/src/steer_opd/training/sc
 +                        )
 +                        summary['equal_depth_openclose'] = bool(is_sequence_probe_pools(probe_teacher_pools))
 +                        if probe_eqdepth_disc is not None and vectors:
-+                            orth_disc = orthogonalize_disc_directions(probe_eqdepth_disc, vectors)
++                            orth_disc = separate_segment_vectors(probe_eqdepth_disc, vectors)
 +                            bicomp_second = (s['operator'], orth_disc, s['operator'], float(s['sv_disc_alpha']))
 +                            summary['eqdepth_disc_alpha'] = float(s['sv_disc_alpha'])
 +                        event(logs, 'dynamic_sv_direction', request_id=pending, step=step, **summary)
@@ -1053,7 +1053,7 @@ diff -ruN a/src/steer_opd/training/verl_plan.py b/src/steer_opd/training/verl_pl
  def build_verl_plan(experiment, settings=None, loss=None):
      settings, loss = settings or VerlSettings(), loss or TrainingLossConfig.from_experiment(experiment)
 +    from steer_opd.training.dynamic_sv import (
-+        FROZEN_CF_PROTOCOL, PROBE_PROTOCOL, PROTOCOL, load_eqdepth_disc_directions, load_frozen_crossfamily_bank,
++        FROZEN_CF_PROTOCOL, PROBE_PROTOCOL, PROTOCOL, load_segment_vectors, load_reference_vectors,
 +        load_orth_axes_multi, load_probe_set, load_probe_teacher_pools_multi,
 +        load_reference_rollouts, load_student_sv_direction, reference_rollout_path, reference_sampling, reference_text,
 +    )
@@ -1069,7 +1069,7 @@ diff -ruN a/src/steer_opd/training/verl_plan.py b/src/steer_opd/training/verl_pl
      deployment = asdict(settings)
 +    if settings.sv_frozen_bank is not None:
 +        cf_layers = list(settings.sv_teacher_layers) if settings.sv_teacher_layers is not None else [settings.teacher_layer]
-+        _, cf_sha = load_frozen_crossfamily_bank(settings.sv_frozen_bank, layers=cf_layers)
++        _, cf_sha = load_reference_vectors(settings.sv_frozen_bank, layers=cf_layers)
 +        hashes[settings.sv_frozen_bank] = cf_sha
 +        sv_protocol = FROZEN_CF_PROTOCOL
 +        cf_meta = {
@@ -1131,7 +1131,7 @@ diff -ruN a/src/steer_opd/training/verl_plan.py b/src/steer_opd/training/verl_pl
 +            probe_meta['orth_axes'] = settings.sv_orth_axes
 +            probe_meta['orth_axes_sha256'] = orth_sha
 +        if settings.sv_eqdepth_disc_bank is not None:
-+            _, eqd_sha = load_eqdepth_disc_directions(settings.sv_eqdepth_disc_bank, layers=probe_layers)
++            _, eqd_sha = load_segment_vectors(settings.sv_eqdepth_disc_bank, layers=probe_layers)
 +            hashes[settings.sv_eqdepth_disc_bank] = eqd_sha
 +            probe_meta['eqdepth_disc_bank'] = settings.sv_eqdepth_disc_bank
 +            probe_meta['eqdepth_disc_sha256'] = eqd_sha

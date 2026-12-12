@@ -1,7 +1,14 @@
-# Steering-assisted OPD Runner
+# OPD Runner
 
-项目使用 Python 3.12。激活提取和教师评分使用 EasySteer，OPD 训练使用独立的 veRL 环境。按本机 NVIDIA 驱动选择兼容的 PyTorch、vLLM 和 CUDA 工具链。EasySteer 的固定版本见[源码清单](ref/easysteer_runtime/manifest.json)。
+提供教师推理、训练和评测入口。准备 Python 3.12、EasySteer 和 veRL 环境，GPU 依赖按节点的 CUDA 驱动安装。
 
-在[配置模板](configs/ablation.json)中设置 EasySteer 解释器及本地模型、数据路径。CPU 编排和训练解释器可用 `STEER_OPD_PYTHON` 指定。
+将任务配置、训练题池及参考轨迹放在结点本地的 `local/`，模型和 tokenizer 路径按节点实际位置填写。用对应方法的 JSON 模板生成任务配置，然后预览或启动训练。
 
-准备好环境和所需数据后，运行 `bash scripts/run_ablation.sh --check` 预览配置。
+```sh
+bash scripts/run_opd.sh local/job.json --check
+bash scripts/run_opd.sh local/job.json --run
+```
+
+教师批量推理使用 `scripts/run_dapo_teacher.slurm`，参数为本地任务目录。数据回传使用任务目录和 `outputs/` 的文件。两处目录均由 Git 忽略。
+
+EasySteer 依赖版本见[运行时清单](ref/easysteer_runtime/manifest.json)。

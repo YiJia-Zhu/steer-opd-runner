@@ -120,3 +120,4 @@ Thumbs.db
 *.swp
 *.swo
 *~
+/local/

@@ -4,7 +4,7 @@ from steer_opd.resumable_core import ROOT,read_json
 
 REVISION='ac26e38d6f1572eb027597b48a9f4e01f6915ef8'
 REFERENCE='ref/implementation_sources/rethinking_comparison.json'
-REFERENCE_SHA256='7906f627617775417b8da9c24d00abeb208b8714a1c6797c5198ba9d0d40c618'
+REFERENCE_SHA256='3990dedd8e7f3ff2801675271731e50113d31bb97b9c3268664ed329c945d529'
 
 
 def defaults():
