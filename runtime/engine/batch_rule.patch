@@ -3,7 +3,7 @@
 @@ -368,4 +368,8 @@
                for p in inputs}
      deployment = asdict(settings)
-+    if experiment['training'].get('batch_rule') not in (True, 'smooth') or settings.alpha != 0 or loss.loss_type != 'loss_a':
++    if experiment['training'].get('batch_rule') not in (True, 'smooth', 'odds') or settings.alpha != 0 or loss.loss_type != 'loss_a':
 +        raise ValueError('Rule-D requires an unsteered teacher and sampled RT')
 +    if any(not str(q.get('answer', '')).strip() for q in original):
 +        raise ValueError('Rule-D requires a gold answer for every training question')
@@ -41,7 +41,7 @@
 +            if self.job_plan['cal_proto'] == 'proto_batch_4':
 +                from rt_core.engine.batch_rule import adjust_batch
 +                stats = adjust_batch(batch, rows, group_size=self.job_plan['settings']['rollout_n'],
-+                                 smooth=self.job_plan['batch_rule'] == 'smooth')
++                                 rule=self.job_plan['batch_rule'])
 +                event(self.log_folder, 'batch_rule', step=self.global_steps, **stats)
              if branch_w is not None:
                  from rt_core.engine.batch_cal import route_batch
