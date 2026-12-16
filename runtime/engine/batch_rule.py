@@ -26,9 +26,17 @@ def adjust_value_b(raw, reward, wins, group_size):
     return torch.where(reward, torch.sigmoid(-z), -torch.sigmoid(z))
 
 
+def adjust_value_c(raw, reward, wins, group_size):
+    ""
+    if group_size < 2:
+        raise ValueError('At least two responses are needed')
+    margin = (group_size * reward.to(raw.dtype) - wins) / (group_size - 1)
+    return margin + (1 - margin.abs()) * torch.tanh(0.5 * raw.detach())
+
+
 def adjust_batch(batch, rows, *, group_size, rule=True):
     tensors = batch.batch
-    raw = tensors['advantages']
+    raw = tensors['advantages'].detach()
     mask = tensors['response_mask'].bool()
     if raw.ndim != 2 or raw.shape != mask.shape or len(rows) != len(raw):
         raise ValueError('Rule-D needs one aligned advantage vector per rollout')
@@ -41,10 +49,11 @@ def adjust_batch(batch, rows, *, group_size, rule=True):
     successes = Counter(q for q, y in zip(groups, passed, strict=True) if y)
     wins = raw.new_tensor([successes[q] for q in groups])[:, None]
     reward = torch.tensor(passed, dtype=torch.bool, device=raw.device)[:, None]
-    if rule == 'odds':
+    if rule in ('odds', 'ties'):
         if not torch.isfinite(raw[mask]).all():
             raise ValueError('Non-finite RT input')
-        adv = adjust_value_b(raw, reward, wins, group_size)
+        credit = adjust_value_c if rule == 'ties' else adjust_value_b
+        adv = credit(raw, reward, wins, group_size)
     elif rule is True or rule == 'smooth':
         adv = adjust_value(raw, reward, wins / group_size, smooth=rule == 'smooth')
     else:

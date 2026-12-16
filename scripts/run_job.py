@@ -28,8 +28,8 @@ def validate_config(config):
     ):
         raise ValueError('filtered_training is a boolean option for dynamic and vanilla quick RT')
     training, evaluation = config['training'], config['evaluation']
-    if 'batch_rule' in training and type(training['batch_rule']) is not bool and training['batch_rule'] not in ('smooth', 'odds'):
-        raise ValueError('training.batch_rule must be a boolean, "smooth" or "odds"')
+    if 'batch_rule' in training and type(training['batch_rule']) is not bool and training['batch_rule'] not in ('smooth', 'odds', 'ties'):
+        raise ValueError('training.batch_rule must be a boolean, "smooth", "odds" or "ties"')
     if training.get('batch_rule'):
         if (method != 'mode_b' or training['loss'] != 'loss_a'
                 or not isinstance(config['cal'], dict)

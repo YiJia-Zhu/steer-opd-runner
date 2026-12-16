@@ -3,7 +3,7 @@
 @@ -368,4 +368,8 @@
                for p in inputs}
      deployment = asdict(settings)
-+    if experiment['training'].get('batch_rule') not in (True, 'smooth', 'odds') or settings.alpha != 0 or loss.loss_type != 'loss_a':
++    if experiment['training'].get('batch_rule') not in (True, 'smooth', 'odds', 'ties') or settings.alpha != 0 or loss.loss_type != 'loss_a':
 +        raise ValueError('Rule-D requires an unsteered teacher and sampled RT')
 +    if any(not str(q.get('answer', '')).strip() for q in original):
 +        raise ValueError('Rule-D requires a gold answer for every training question')
