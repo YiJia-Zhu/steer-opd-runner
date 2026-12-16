@@ -51,7 +51,7 @@
 +                    if not hasattr(self, '_solutions'):
 +                        self._solutions = load_aux_data(self.job_plan, self._cal_gold)
 +                    tasks, details = build_aux_requests(rows, self.scorer.codecs['student'].tokenizer,
-+                        self._cal_gold, self._solutions, self.job_plan['settings']['rollout_n'])
++                        self._cal_gold, self._solutions, self.job_plan['settings']['rollout_n'], rule=self.job_plan['batch_rule'])
 +                    conditional = {}
 +                    if tasks:
 +                        conditional, = self.actor_rollout_wg.score_aux_requests(tasks)
