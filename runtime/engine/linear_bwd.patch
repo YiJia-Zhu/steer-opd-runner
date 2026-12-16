@@ -1,6 +1,6 @@
 --- a/src/rt_core/engine/train_loop.py
 +++ b/src/rt_core/engine/train_loop.py
-@@ -24,10 +24,25 @@
+@@ -24,10 +24,30 @@
  
  def task_runner_class():
      import ray
@@ -15,6 +15,11 @@
 +
 +    class SteerActorRolloutWorker(ActorRolloutRefWorker):
 +        @register(dispatch_mode=Dispatch.ONE_TO_ALL)
++        def score_aux_requests(self, tasks):
++            from rt_core.engine.batch_rule import score_aux_requests
++            return score_aux_requests(self.actor.engine, tasks)
++
++        @register(dispatch_mode=Dispatch.ONE_TO_ALL)
 +        def init_model(self):
 +            super().init_model()
 +            if self.actor_rope_fp32:
@@ -27,7 +32,7 @@
  
      class SteerTrainer(EvaluationTextMixin, RayPPOTrainer):
          def init_workers(self):
-@@ -225,6 +240,8 @@
+@@ -225,6 +245,8 @@
  
                  scorer.start()
                  _,worker_group=self.add_actor_rollout_worker(config)

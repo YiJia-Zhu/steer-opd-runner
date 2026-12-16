@@ -30,8 +30,15 @@ def validate_config(config):
     training, evaluation = config['training'], config['evaluation']
     if 'actor_rope_fp32' in training and (type(training['actor_rope_fp32']) is not bool or method == 'mode_c'):
         raise ValueError('actor_rope_fp32 requires a boolean and a vanilla or dynamic run')
-    if 'batch_rule' in training and type(training['batch_rule']) is not bool and training['batch_rule'] not in ('smooth', 'odds', 'ties'):
-        raise ValueError('training.batch_rule must be a boolean, "smooth", "odds" or "ties"')
+    if 'batch_rule' in training and type(training['batch_rule']) is not bool and training['batch_rule'] not in (
+            'smooth', 'odds', 'ties', 'aux_a', 'aux_b', 'aux_c', 'aux_d', 'aux_e'):
+        raise ValueError('Unsupported training.batch_rule')
+    solution = training.get('batch_rule') in ('aux_a', 'aux_b', 'aux_c', 'aux_d', 'aux_e')
+    if solution and (not training.get('actor_rope_fp32') or training['rollouts_per_question'] != 4
+                     or config['gpu'].get('profile') != SINGLE_GPU_PROFILE or not training.get('aux_index')):
+        raise ValueError('Solution scoring requires a pinned cache, one GPU, four rollouts and FP32 RoPE')
+    if not solution and 'aux_index' in training:
+        raise ValueError('Unexpected solution cache')
     if training.get('batch_rule'):
         if (method != 'mode_b' or training['loss'] != 'loss_a'
                 or not isinstance(config['cal'], dict)
