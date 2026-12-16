@@ -28,6 +28,8 @@ def validate_config(config):
     ):
         raise ValueError('filtered_training is a boolean option for dynamic and vanilla quick RT')
     training, evaluation = config['training'], config['evaluation']
+    if 'actor_rope_fp32' in training and (type(training['actor_rope_fp32']) is not bool or method == 'mode_c'):
+        raise ValueError('actor_rope_fp32 requires a boolean and a vanilla or dynamic run')
     if 'batch_rule' in training and type(training['batch_rule']) is not bool and training['batch_rule'] not in ('smooth', 'odds', 'ties'):
         raise ValueError('training.batch_rule must be a boolean, "smooth", "odds" or "ties"')
     if training.get('batch_rule'):

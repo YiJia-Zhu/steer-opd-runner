@@ -105,7 +105,7 @@
                 *Path(__file__).resolve().parent.glob('*.yaml'), ROOT/'src/rt_core/span_align.py',
                 ROOT/'src/rt_core/score_backend.py', ROOT/'src/rt_core/backend_worker.py',
                 ROOT/'scripts/gpu_dispatch.py', ROOT/'src/rt_core/gen_policy.py',
-@@ -451,6 +455,9 @@
+@@ -453,6 +457,9 @@
          overrides.update({'trainer.max_actor_ckpt_to_keep':None,
              'trainer.rollout_data_dir':None,'trainer.validation_data_dir':None,
              'trainer.log_val_generations':0})

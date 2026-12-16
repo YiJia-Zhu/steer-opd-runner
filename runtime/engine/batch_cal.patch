@@ -1652,7 +1652,7 @@
      from rt_core.engine.base_defaults import provenance
      plan['base_defaults']=provenance()
      if settings.gpu_profile in MIXED_GPU_PROFILES:
-@@ -428,6 +760,11 @@
+@@ -430,6 +762,11 @@
          overrides['actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling'] = False
      if s.get('actor_activation_offload') is False:
          overrides['actor_rollout_ref.model.enable_activation_offload'] = False

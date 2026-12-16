@@ -319,7 +319,7 @@
              'act_gen_cal': False, 'act_train_cal': False,
              'request_seed_policy': SEED_POLICY,
              'student_logprob_source': STUDENT_LOGPROB_SOURCE,
-@@ -428,6 +443,11 @@
+@@ -430,6 +445,11 @@
          overrides['actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling'] = False
      if s.get('actor_activation_offload') is False:
          overrides['actor_rollout_ref.model.enable_activation_offload'] = False

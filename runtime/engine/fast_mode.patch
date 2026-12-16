@@ -64,7 +64,7 @@
 +        learning_rate=f'Quick RT uses {settings.learning_rate:g}.')
      if settings.gpu_profile in MIXED_GPU_PROFILES:
          adaptations = plan['base_defaults']['adaptations']
-@@ -436,5 +445,5 @@
+@@ -438,5 +447,5 @@
              'data.val_files':[str(root/'data/benchmarks.parquet')],
              'data.validation_shuffle':False,
 -            'trainer.val_before_train':True,'trainer.test_freq':s['evaluation_freq'],

@@ -1,6 +1,6 @@
 --- a/src/rt_core/engine/train_loop.py
 +++ b/src/rt_core/engine/train_loop.py
-@@ -24,10 +24,21 @@
+@@ -24,10 +24,25 @@
  
  def task_runner_class():
      import ray
@@ -17,16 +17,21 @@
 +        @register(dispatch_mode=Dispatch.ONE_TO_ALL)
 +        def init_model(self):
 +            super().init_model()
++            if self.actor_rope_fp32:
++                from rt_core.engine.linear_bwd import configure_actor_rope
++                configure_actor_rope(self.actor.engine.module)
++                print('Using FP32 outer product for actor RoPE', flush=True)
 +            self.linear_backward_library = register_missing_cuda_linear_backward()
 +            if self.linear_backward_library is not None:
 +                print('Registered dense CUDA linear backward for the actor', flush=True)
  
      class SteerTrainer(EvaluationTextMixin, RayPPOTrainer):
          def init_workers(self):
-@@ -225,6 +236,7 @@
+@@ -225,6 +240,8 @@
  
                  scorer.start()
                  _,worker_group=self.add_actor_rollout_worker(config)
++                SteerActorRolloutWorker.actor_rope_fp32 = plan.get('actor_rope_fp32', False)
 +                self.role_worker_mapping[Role.ActorRollout] = ray.remote(SteerActorRolloutWorker)
                  validate_config(config=config,use_reference_policy=False,use_critic=False)
                  model=omega_conf_to_dataclass(config.actor_rollout_ref.model,dataclass_type=HFModelConfig)

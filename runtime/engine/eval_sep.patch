@@ -1,6 +1,6 @@
 --- a/src/rt_core/engine/plan_builder.py
 +++ b/src/rt_core/engine/plan_builder.py
-@@ -304,2 +304,6 @@
+@@ -306,2 +306,6 @@
          _, plan['evaluation'] = evaluation_rows(validation, metadata)
 +
 +    plan['automatic_evaluation'] = False

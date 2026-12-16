@@ -280,6 +280,8 @@ def build_verl_plan(experiment, settings=None, loss=None):
             'Student FSDP2 on four RTX 3090s. Student rollout uses one vLLM DP4 server on those cards '
             'and one TP1 server on the A100. Frozen teacher TP1 uses the A100 during scoring.'
         )
+    if experiment.get('training', {}).get('actor_rope_fp32'):
+        plan['actor_rope_fp32'] = True
     if experiment.get('p0_training'):
         from rt_core.engine.eval_proto import evaluation_rows, gold_answers
 
