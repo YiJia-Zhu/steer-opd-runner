@@ -15,7 +15,7 @@
 +        raise ValueError('Formal extension requires one training pass or less and batch32 x4 RT')
 --- a/src/rt_core/engine/resume_io.py
 +++ b/src/rt_core/engine/resume_io.py
-@@ -25,3 +25,13 @@
+@@ -25,3 +25,14 @@
          if source.get(name)!=plan.get(name):raise ValueError(f'Resume training question pool differs: {name}')
 -    ignore={'run_name','enable_diag'}
 +    step = int(path.name.removeprefix('global_step_'))
@@ -25,21 +25,24 @@
 +            or plan['settings'].get('lr_scheduler', 'constant') != 'constant'):
 +        raise ValueError('Extend a completed constant-LR formal run to a later step')
 +    for key in ('cal_proto', 'cal_ref_records', 'cal_history', 'tokenizer_paths',
-+                'verl_revision', 'cal_mode', 'baseline_method', 'p0_training'):
++                'verl_revision', 'cal_mode', 'baseline_method', 'p0_training',
++                'actor_rope_fp32', 'batch_rule', 'aux_records'):
 +        if source.get(key) != plan.get(key):
 +            raise ValueError(f'Resume changes {key}')
 +    ignore = {'run_name', 'total_steps', 'save_freq', 'evaluation_freq'}
      old={k:v for k,v in source['settings'].items() if k not in ignore}
-@@ -35,3 +45,7 @@
+@@ -35,3 +46,9 @@
          return matches[0]
 -    for name in ('loss_fn.py','train_adapt.py','loss_cfg.py','idle_engine.py'):
 +    names = ['loss_fn.py','train_adapt.py','loss_cfg.py','idle_engine.py','train_loop.py',
 +             'score_srv.py','sample_seeds.py']
 +    if source.get('cal_mode') == 'dynamic':
 +        names.append('batch_cal.py')
++    if source.get('batch_rule'):
++        names.append('batch_rule.py')
 +    for name in names:
          if computation_sha(source, name) != computation_sha(plan, name):
-@@ -44,3 +58,6 @@
+@@ -44,3 +61,6 @@
              return
 -    step=int(path.name.removeprefix('global_step_'))
 +    receipt = read_json(path / 'checkpoint.complete.json')
@@ -47,7 +50,7 @@
 +            or receipt['binding'] != digest({k:v for k,v in receipt.items() if k != 'binding'})):
 +        raise ValueError('Source checkpoint receipt does not match the plan')
      if not (source_root/'checkpoints/latest_checkpointed_iteration.txt').is_file():raise ValueError('Uncommitted source checkpoint')
-@@ -54,2 +71,10 @@
+@@ -54,2 +74,10 @@
             for p in required}
 +    for item in required:
 +        recorded = receipt['files'][str(item.relative_to(path))]
@@ -58,7 +61,7 @@
 +        files[stored_path(anchor)] = {'sha256':file_sha256(anchor), 'size':anchor.stat().st_size,
 +                                     'mtime_ns':anchor.stat().st_mtime_ns}
      plan['resume_source']={'checkpoint':stored_path(path),'step':step,
-@@ -58,2 +83,20 @@
+@@ -58,2 +86,20 @@
          'change':'Compatible run transfer; model, optimizer, scheduler, RNG and dataloader restored'}
 +
 +
@@ -79,7 +82,7 @@
 +        raise ValueError('Invalid Rule-A anchor')
 +    atomic_torch(ROOT / plan['output'] / 'metadata' / name, {**data, 'plan_binding':plan['binding']})
  
-@@ -73,2 +116,4 @@
+@@ -73,2 +119,4 @@
      source=plan.get('resume_source')
 +    if plan.get('external_evaluation'):
 +        return
