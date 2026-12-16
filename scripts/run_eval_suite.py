@@ -5,6 +5,7 @@ from importlib.metadata import version
 import json
 import os
 import sys
+from eval_tasks import CODE, EXTRAS, extra_rows, grade, isolated_check
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
@@ -27,6 +28,7 @@ SUITES = (
 )
 EXTRA_SUITES = (
     ('MATH-500', 500, 1, 'accuracy'),
+    *((name, count, n, 'accuracy' if n == 1 else f'avg@{n}') for name, (count, n) in EXTRAS.items()),
 )
 
 
@@ -65,7 +67,18 @@ def load_benchmark_rows(selected_names=None):
                         'question': item['question'],
                         'ground_truth': str(item['answer']).strip(),
                     })
+    rows.extend(extra_rows(selected))
+    expected = sum(count * n for name, count, n, _ in (*SUITES, *EXTRA_SUITES) if name in selected)
+    if len(rows) != expected or len({r['sample_id'] for r in rows}) != expected:
+        raise ValueError('Incomplete or duplicated evaluation requests')
     return rows
+
+
+def render_prompt(tokenizer, row):
+    if row.get('messages'):
+        return tokenizer.apply_chat_template(row['messages'], tokenize=False, add_generation_prompt=True,
+                                             enable_thinking=False)
+    return prompt_text(tokenizer, row['question'], enable_thinking=False)
 
 
 def main():
@@ -135,24 +148,105 @@ def main():
         'sampling': sampling,
         'repetition_detection': REPETITION_DETECTION,
     }
-    if selected_names != tuple(valid_names):
+    rows = load_benchmark_rows(selected_names)
+    if set(selected_names).intersection(EXTRAS):
+        params_meta.update(schema='dapo_extended_v1', rows_sha256=digest(rows),
+                           grading_sha256=file_sha256(Path(__file__).with_name('eval_tasks.py')))
+    if selected_names != ('MATH-100', 'AIME2025', 'MATH-500'):
         params_meta['benchmarks'] = list(selected_names)
     stage = StageCheckpoint(output, digest(params_meta))
     if stage.load():
         print(json.dumps(read_json(output / 'summary.json'), indent=2), flush=True)
         return
 
-    rows = load_benchmark_rows(selected_names)
     activate_verl()
+    if CODE in selected_names and not isolated_check('assert True'):
+        raise RuntimeError('HumanEval sandbox failed its self-test')
+    seeds = [plan['seed'] + r['sample_index'] for r in rows]
+    raw = output / 'raw' / 'generations.json'
+    generated = StageCheckpoint(raw.parent, digest([params_meta, rows, seeds]))
+    if generated.load():
+        packed = read_json(raw)
+    else:
+        packed = generate(rows, seeds, tokenizer_path, rollout, sampling, plan, standalone_ckpt,
+                          receipt if standalone_ckpt else None, identity, eval_step)
+        atomic_json(raw, packed)
+        generated.commit([raw], trajectories=len(packed))
+
+    by_bench = {name: [] for name in selected_names}
+    all_responses = []
+    for row, res, sd in zip(rows, packed, seeds, strict=True):
+        if res['question_id'] != row['sample_id']:
+            raise ValueError('Generation does not match the expected question and sample')
+        if row['benchmark'] in EXTRAS:
+            acc = grade(row, res['text'])
+        else:
+            acc = int(compute_score(row['data_source'], res['text'], row['ground_truth'])['acc'])
+        rec = {
+            **res,
+            'benchmark': row['benchmark'],
+            'question_id': row['question_id'],
+            'sample_id': row['sample_id'],
+            'sample_index': row['sample_index'],
+            'seed': sd,
+            'correct': bool(acc),
+            'token_count': len(res['token_ids']),
+        }
+        all_responses.append(rec)
+        by_bench[row['benchmark']].append(rec)
+
+    summary = {
+        'run_dir': str(standalone_ckpt if standalone_ckpt is not None else run),
+        'step': eval_step,
+        'presence_penalty': args.presence_penalty,
+        'benchmarks': {},
+    }
+    for bname, count, samples, metric in (*SUITES, *EXTRA_SUITES):
+        if bname not in selected_names:
+            continue
+        items = by_bench[bname]
+        lens = sorted(x['token_count'] for x in items)
+        n = len(items)
+        med = lens[n // 2] if n % 2 else 0.5 * (lens[n // 2 - 1] + lens[n // 2])
+        correct = sum(x['correct'] for x in items)
+        stops = sum(x['finish_reason'] == 'stop' and x.get('stop_reason') != 'repetition_detected' for x in items)
+        length_stops = sum(x['finish_reason'] == 'length' for x in items)
+        rep_stops = sum(x.get('stop_reason') == 'repetition_detected' for x in items)
+        summary['benchmarks'][bname] = {
+            'questions': count,
+            'samples_per_question': samples,
+            'trajectories': n,
+            'correct_trajectories': correct,
+            metric: correct / n,
+            'mean_tokens': sum(lens) / n,
+            'median_tokens': med,
+            'normal_stops': stops,
+            'length_stops': length_stops,
+            'repetition_stops': rep_stops,
+        }
+
+    resp_path = output / 'responses.json'
+    sum_path = output / 'summary.json'
+    atomic_json(resp_path, all_responses)
+    atomic_json(sum_path, summary)
+    stage.commit([resp_path, sum_path], trajectories=len(all_responses))
+    print(json.dumps(summary, indent=2), flush=True)
+
+
+def generate(rows, seeds, tokenizer_path, rollout, sampling, plan, standalone_ckpt, receipt, identity, eval_step):
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
     prompts = [
-        tokenizer.encode(prompt_text(tokenizer, r['question'], enable_thinking=False), add_special_tokens=False)
+        tokenizer.encode(render_prompt(tokenizer, r), add_special_tokens=False)
         for r in rows
     ]
 
+
+    max_required = max(map(len, prompts)) + sampling['max_tokens']
+    if max_required > rollout['max_model_len']:
+        rollout = {**rollout, 'max_model_len': max_required}
     model_path = ROOT / plan['student']
     if standalone_ckpt is not None:
         for rel_name, meta in receipt['files'].items():
@@ -209,67 +303,12 @@ def main():
     banned = [added[t] for t in ('<|image_pad|>', '<|video_pad|>') if t in added]
     llm.collective_rpc('monkey_patch_model', kwargs={'vocab_size': len(tok), 'banned_token_ids': banned})
 
-    seeds = [plan['seed'] + r['sample_index'] for r in rows]
     sp_list = [
         SamplingParams(n=1, seed=sd, detokenize=True, repetition_detection=vllm_repetition_detection(), **sampling)
         for sd in seeds
     ]
     outputs = llm.generate([{'prompt_token_ids': p} for p in prompts], sp_list, use_tqdm=True)
-    packed = pack_outputs([{'id': r['sample_id']} for r in rows], prompts, outputs, n=1)
-
-    by_bench = {'MATH-100': [], 'AIME2025': [], 'MATH-500': []}
-    all_responses = []
-    for row, res, sd in zip(rows, packed, seeds, strict=True):
-        acc = int(compute_score(row['data_source'], res['text'], row['ground_truth'])['acc'])
-        rec = {
-            **res,
-            'benchmark': row['benchmark'],
-            'question_id': row['question_id'],
-            'sample_id': row['sample_id'],
-            'sample_index': row['sample_index'],
-            'seed': sd,
-            'correct': bool(acc),
-            'token_count': len(res['token_ids']),
-        }
-        all_responses.append(rec)
-        by_bench[row['benchmark']].append(rec)
-
-    summary = {
-        'run_dir': str(standalone_ckpt if standalone_ckpt is not None else run),
-        'step': eval_step,
-        'presence_penalty': args.presence_penalty,
-        'benchmarks': {},
-    }
-    for bname, count, samples, metric in (*SUITES, *EXTRA_SUITES):
-        if bname not in selected_names:
-            continue
-        items = by_bench[bname]
-        lens = sorted(x['token_count'] for x in items)
-        n = len(items)
-        med = lens[n // 2] if n % 2 else 0.5 * (lens[n // 2 - 1] + lens[n // 2])
-        correct = sum(x['correct'] for x in items)
-        stops = sum(x['finish_reason'] == 'stop' and x.get('stop_reason') != 'repetition_detected' for x in items)
-        length_stops = sum(x['finish_reason'] == 'length' for x in items)
-        rep_stops = sum(x.get('stop_reason') == 'repetition_detected' for x in items)
-        summary['benchmarks'][bname] = {
-            'questions': count,
-            'samples_per_question': samples,
-            'trajectories': n,
-            'correct_trajectories': correct,
-            metric: correct / n,
-            'mean_tokens': sum(lens) / n,
-            'median_tokens': med,
-            'normal_stops': stops,
-            'length_stops': length_stops,
-            'repetition_stops': rep_stops,
-        }
-
-    resp_path = output / 'responses.json'
-    sum_path = output / 'summary.json'
-    atomic_json(resp_path, all_responses)
-    atomic_json(sum_path, summary)
-    stage.commit([resp_path, sum_path], trajectories=len(all_responses))
-    print(json.dumps(summary, indent=2), flush=True)
+    return pack_outputs([{'id': r['sample_id']} for r in rows], prompts, outputs, n=1)
 
 
 if __name__ == '__main__':

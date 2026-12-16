@@ -4,7 +4,14 @@
 
 
 
-from rt_core.vec_ops import slerp, op_m, op_l, validate_operator
+from rt_core.vec_ops import (
+    slerp,
+    op_m,
+    op_l,
+    op_n,
+    op_o,
+    validate_operator,
+)
 
 
 ALGORITHM = "rt_op_01"
@@ -18,6 +25,8 @@ ALGO_OP_11 = "rt_op_11"
 ALGO_OP_08 = "rt_op_08"
 ALGO_OP_09 = "rt_op_09"
 ALGO_OP_10 = "rt_op_10"
+ALGO_OP_12 = "rt_op_12"
+ALGO_OP_13 = "rt_op_13"
 
 
 def register():
@@ -191,6 +200,9 @@ def register():
             def _transform(self, hidden_state, params):
                 if self.alpha == 0:
                     return hidden_state
+                if target_mode == "lda_theta_proj_axis":
+
+                    return op_n(hidden_state, params["h1"], params["h2"], self.alpha)
                 dtype = torch.float64 if hidden_state.dtype == torch.float64 else torch.float32
                 h = hidden_state.to(dtype)
                 mu_t = params["h1"].to(device=h.device, dtype=dtype)
@@ -209,6 +221,12 @@ def register():
                     if not torch.isfinite(mu_t.norm()) or dyn_kappa <= 0.0:
                         return hidden_state
                     return op_l(hidden_state, mu_t, mu_s, self.alpha, kappa=dyn_kappa)
+                if target_mode == "lda_proto":
+
+                    dyn_kappa = float(mu_t.norm().item())
+                    if not torch.isfinite(mu_t.norm()) or dyn_kappa <= 0.0:
+                        return hidden_state
+                    return op_o(hidden_state, mu_t, mu_s, self.alpha, kappa=dyn_kappa)
                 if target_mode == "op_m_target":
                     return op_m(hidden_state, diff_u, self.alpha)
 
@@ -245,5 +263,13 @@ def register():
     _reg_gate_op(
         ALGO_OP_10, "_rt_op_10_flag",
         target_mode="op_l_target", gate_mode="relu", kappa=None,
+    )
+    _reg_gate_op(
+        ALGO_OP_12, "_rt_op_12_flag",
+        target_mode="lda_theta_proj_axis", gate_mode="relu", kappa=None,
+    )
+    _reg_gate_op(
+        ALGO_OP_13, "_rt_op_13_flag",
+        target_mode="lda_proto", gate_mode="relu", kappa=None,
     )
     return True

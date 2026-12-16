@@ -1,0 +1,54 @@
+--- a/src/rt_core/engine/plan_builder.py
++++ b/src/rt_core/engine/plan_builder.py
+@@ -368,4 +368,8 @@
+               for p in inputs}
+     deployment = asdict(settings)
++    if experiment['training'].get('batch_rule') not in (True, 'smooth') or settings.alpha != 0 or loss.loss_type != 'loss_a':
++        raise ValueError('Rule-D requires an unsteered teacher and sampled RT')
++    if any(not str(q.get('answer', '')).strip() for q in original):
++        raise ValueError('Rule-D requires a gold answer for every training question')
+     if settings.cal_bank is not None:
+         cf_layers = list(settings.cal_layers) if settings.cal_layers is not None else [settings.layer_id]
+@@ -457,4 +461,8 @@
+         reference = {'cal_aux': probe_meta}
+         reference_phase = 'fused_clean_probe_generation'
++    elif experiment['training'].get('batch_rule'):
++        cal_proto = 'proto_batch_4'
++        reference = {}
++        reference_phase = 'inbatch_grade'
+     elif settings.cal_grp is not None or settings.cal_sel or settings.cal_filt or settings.cal_bwt is not None:
+         if settings.cal_bwt is not None or settings.cal_grp == 'grp_03':
+@@ -560,4 +568,6 @@
+             'execution_hold': experiment.get('execution_hold'), 'training_started': False,
+             'gpu_training_acceptance': 'pending'}
++    plan.update(steering_role=None, direction=None, batch_rule=experiment['training']['batch_rule'],
++                phase_order=['student_rollout', 'inbatch_grade', 'frozen_scoring', 'batch_rule', 'student_update'])
+     if single_gpu:
+         plan['gpu_residency'] = 'sleep_teacher_and_offload_student_between_steps'
+--- a/src/rt_core/engine/train_loop.py
++++ b/src/rt_core/engine/train_loop.py
+@@ -74,5 +74,6 @@
+             self._cal_ref_ids = None
+             self._cal_classify = bool(
+-                self.job_plan['settings'].get('cal_sel')
++                self.job_plan.get('cal_proto') == 'proto_batch_4'
++                or self.job_plan['settings'].get('cal_sel')
+                 or self.job_plan['settings'].get('cal_grp')
+                 or self.job_plan['settings'].get('cal_filt')
+@@ -179,4 +180,9 @@
+                 training_masks=masks, allow_empty=(select_rows or cs_filter or branch_w is not None),
+             )
++            if self.job_plan['cal_proto'] == 'proto_batch_4':
++                from rt_core.engine.batch_rule import adjust_batch
++                stats = adjust_batch(batch, rows, group_size=self.job_plan['settings']['rollout_n'],
++                                 smooth=self.job_plan['batch_rule'] == 'smooth')
++                event(self.log_folder, 'batch_rule', step=self.global_steps, **stats)
+             if branch_w is not None:
+                 from rt_core.engine.batch_cal import route_batch
+--- a/src/rt_core/engine/diag_monitor.py
++++ b/src/rt_core/engine/diag_monitor.py
+@@ -145,3 +145,3 @@
+         atomic_json(target,{'step':step,'student_policy_step':step-1,
+-            'measurement':'same_rollout_pre_update','teacher':'ref_mode_d',
++            'measurement':'same_rollout_pre_update','teacher':'unsteered_teacher',
+             'metric_version':METRIC_VERSION,'matching_rule_version':RULE_VERSION,

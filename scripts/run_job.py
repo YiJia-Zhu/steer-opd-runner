@@ -28,6 +28,16 @@ def validate_config(config):
     ):
         raise ValueError('filtered_training is a boolean option for dynamic and vanilla quick RT')
     training, evaluation = config['training'], config['evaluation']
+    if 'batch_rule' in training and type(training['batch_rule']) is not bool and training['batch_rule'] != 'smooth':
+        raise ValueError('training.batch_rule must be a boolean or "smooth"')
+    if training.get('batch_rule'):
+        if (method != 'mode_b' or training['loss'] != 'loss_a'
+                or not isinstance(config['cal'], dict)
+                or config['cal'].get('w') != 0
+                or set(config['cal']) - {'w', 'op', 'layer_id', 'max_ctx',
+                                               'p_ib_pos', 'p_pref', 'p_ap_pref'}
+                or 'ref_records' in config or 'ref_sampling' in config):
+            raise ValueError('Rule-D uses the dynamic grader with raw RT, alpha=0 and no reference generation')
     sampling = config['sampling'] if method == 'mode_c' else config['act_sampling']
     if method != 'mode_c':
         paths = (config['student'], config['teacher'], config['data_dir'],
@@ -52,9 +62,21 @@ def validate_config(config):
     if 'mask_tail_rep' in training:
         if type(training['mask_tail_rep']) is not bool or method == 'mode_c':
             raise ValueError('training.mask_tail_rep is a boolean option for dynamic and vanilla RT')
+    if 'repetition_max_pattern_size' in training and training['repetition_max_pattern_size'] is not None:
+        if type(training['repetition_max_pattern_size']) is not int or training['repetition_max_pattern_size'] < 1:
+            raise ValueError('training.repetition_max_pattern_size must be a positive integer')
     expected_benchmarks = {'MATH-500': 100} if schedule == 'fast' else {'MATH-500': 500, 'AIME2025': 30}
-    if (evaluation['benchmarks'] != expected_benchmarks or evaluation['samples_per_question'] != 1
-            or evaluation['before_training'] is not (schedule == 'full')):
+    extend = 'extend_from' in training
+    if extend and (schedule != 'full' or method == 'mode_c' or not training['extend_from']
+                   or training.get('lr_scheduler') != 'constant'):
+        raise ValueError('Extensions require a source checkpoint and constant LR formal RT')
+    external = evaluation.get('external', extend)
+    if (type(external) is not bool or (extend and not external)
+            or (external and (schedule != 'full' or method == 'mode_c'))):
+        raise ValueError('External evaluation requires formal vanilla or dynamic RT and is mandatory for extensions')
+    samples = {'MATH-500': 1, 'AIME2025': 4} if external else 1
+    if (evaluation['benchmarks'] != expected_benchmarks or evaluation['samples_per_question'] != samples
+            or evaluation['before_training'] is not (schedule == 'full' and not external)):
         raise ValueError(f'Evaluation must match the {schedule} benchmark protocol')
     evaluation_tokens = evaluation.get('max_response_tokens', sampling['max_response_tokens'])
     if type(evaluation_tokens) is not int or evaluation_tokens < 1:
@@ -91,7 +113,11 @@ def validate_config(config):
                     'p_bank', 'p_var', 'p_w2', 'p_seg_bank', 'p_seg_pos',
                     'p_anc',
                     'p_t_pool', 'p_t_cls', 'p_t_ap', 'p_t_w', 'p_t_op',
-                    'p_tau'}
+                    'p_tau',
+                    'p_hset', 'p_sel', 'p_grp',
+                    'p_filt', 'p_cut',
+                    'p_bwt', 'p_den', 'p_qsz',
+                    'p_min', 'p_off', 'p_age', 'p_max'}
         if not required <= cal_cfg.keys() <= required | optional:
             raise ValueError('Dynamic cal_cfg requires the operator, alpha, layer and capture context')
         if type(cal_cfg['p_ib_pos']) is not bool:
@@ -225,6 +251,32 @@ def validate_config(config):
                 raise ValueError('cal_cfg.p_tau must be a positive number')
             if any(cal_cfg.get(k) is not None for k in ('p_q', 'p_g1', 'p_g2', 'p_t_w')):
                 raise ValueError('cal_cfg.p_tau cannot be combined with entropy gates, g1/tangent, or term cal_cfg')
+        if 'p_hset' in cal_cfg and cal_cfg['p_hset'] is not None:
+            if not isinstance(cal_cfg['p_hset'], str) or not cal_cfg['p_hset'].strip():
+                raise ValueError('cal_cfg.history_probe_set must be a nonempty path')
+        if 'p_sel' in cal_cfg and type(cal_cfg['p_sel']) is not bool:
+            raise ValueError('cal_cfg.select_rows_update must be a JSON boolean')
+        if 'p_grp' in cal_cfg and cal_cfg['p_grp'] is not None:
+            if cal_cfg['p_grp'] not in ('measure_only', 'grp_01', 'grp_02', 'grp_03'):
+                raise ValueError('Invalid cal_cfg.item_group')
+        if 'p_bwt' in cal_cfg and cal_cfg['p_bwt'] is not None:
+            if type(cal_cfg['p_bwt']) not in (int, float) or float(cal_cfg['p_bwt']) < 0.0:
+                raise ValueError('cal_cfg.cal_bwt must be a nonnegative number')
+        for k_int in ('p_den', 'p_qsz', 'p_min', 'p_max'):
+            if k_int in cal_cfg and cal_cfg[k_int] is not None:
+                if type(cal_cfg[k_int]) is not int or cal_cfg[k_int] < (0 if k_int in ('p_den', 'p_max') else 1):
+                    raise ValueError(f'Invalid cal_cfg.{k_int}')
+        if 'p_off' in cal_cfg and cal_cfg['p_off'] is not None:
+            if type(cal_cfg['p_off']) not in (int, float) or float(cal_cfg['p_off']) < 0.0:
+                raise ValueError('cal_cfg.cal_off must be a nonnegative number')
+        if 'p_age' in cal_cfg and cal_cfg['p_age'] is not None:
+            if type(cal_cfg['p_age']) not in (int, float) or not 0.0 < float(cal_cfg['p_age']) <= 1.0:
+                raise ValueError('cal_cfg.cal_age must lie in (0, 1]')
+        if 'p_filt' in cal_cfg and type(cal_cfg['p_filt']) is not bool:
+            raise ValueError('cal_cfg.filter_on must be a JSON boolean')
+        if 'p_cut' in cal_cfg and cal_cfg['p_cut'] is not None:
+            if type(cal_cfg['p_cut']) not in (int, float) or float(cal_cfg['p_cut']) < 0.0:
+                raise ValueError('cal_cfg.filter_cut must be a nonnegative number')
         if 'ref_records' in config:
             path = config['ref_records']
             if not isinstance(path, str) or not path.strip():
@@ -265,6 +317,7 @@ def training_arguments(config, mode, *, experiment, bank=None):
         score_context = config['ref_scoring']['max_context_tokens']
     flags = {
         'config': experiment, 'run-name': config['run_name'], 'out-root': config['out_root'],
+        'resume-from': training.get('extend_from'),
         'loss': training['loss'], 'anchor-coef': training.get('anchor_coef'),
         'reference-model': training.get('reference_model'),
         'learning-rate': training['learning_rate'],
@@ -339,6 +392,28 @@ def training_arguments(config, mode, *, experiment, bank=None):
                 flags['cal-t-op'] = cal_cfg['p_t_op']
         if cal_cfg.get('p_tau') is not None:
             flags['cal-tau'] = cal_cfg['p_tau']
+        if cal_cfg.get('p_hset') is not None:
+            flags['cal-hset'] = cal_cfg['p_hset']
+        if cal_cfg.get('p_grp') is not None:
+            flags['cal-grp'] = cal_cfg['p_grp']
+        if cal_cfg.get('p_cut') is not None:
+            flags['cal-cut'] = cal_cfg['p_cut']
+        if cal_cfg.get('p_bwt') is not None:
+            flags['cal-bwt'] = cal_cfg['p_bwt']
+        if cal_cfg.get('p_den') is not None:
+            flags['cal-den'] = cal_cfg['p_den']
+        if cal_cfg.get('p_qsz') is not None:
+            flags['cal-qsz'] = cal_cfg['p_qsz']
+        if cal_cfg.get('p_min') is not None:
+            flags['cal-min'] = cal_cfg['p_min']
+        if cal_cfg.get('p_off') is not None:
+            flags['cal-off'] = cal_cfg['p_off']
+        if cal_cfg.get('p_age') is not None:
+            flags['cal-age'] = cal_cfg['p_age']
+        if cal_cfg.get('p_max') is not None:
+            flags['cal-max'] = cal_cfg['p_max']
+        if training.get('repetition_max_pattern_size') is not None:
+            flags['repetition-max-pattern-size'] = training['repetition_max_pattern_size']
     argv = [mode]
     for flag, value in flags.items():
         if value is not None:
@@ -353,6 +428,8 @@ def training_arguments(config, mode, *, experiment, bank=None):
         'cal-per-item': method == 'mode_b' and bool(cal_cfg.get('p_per_item', False)),
         'no-cal-ib-pos': method == 'mode_b' and (cal_cfg.get('p_ib_pos', True) is False),
         'cal-ap-pos': method == 'mode_b' and bool(cal_cfg.get('p_ap_pos', False)),
+        'cal-sel': method == 'mode_b' and bool(cal_cfg.get('p_sel', False)),
+        'cal-filt': method == 'mode_b' and bool(cal_cfg.get('p_filt', False)),
         'mask-tail-rep': method in ('mode_b', 'mode_a') and bool(training.get('mask_tail_rep', False)),
     }
     argv.extend(f'--{flag}' for flag, enabled in switches.items() if enabled)
@@ -478,7 +555,9 @@ def main():
     if args.prepare and method == 'mode_c' and config['schedule'] == 'full' and config['cal']['vec_file'] is None:
         parser.error('Static formal --prepare requires an existing cal_cfg.bank path')
     source = prepare(baseline=method == 'mode_a', mode_b_rt=method == 'mode_b',
-                     quick=config['schedule'] == 'fast')
+                     batch_rule=bool(config['training'].get('batch_rule', False)),
+                     quick=config['schedule'] == 'fast', extend='extend_from' in config['training'],
+                     external_evaluation=config['evaluation'].get('external', False))
     env = {**os.environ, 'PYTHONPATH': os.pathsep.join((str(source), os.environ.get('PYTHONPATH', '')))}
     with ExitStack() as locks:
         experiment, bank = config_path, None

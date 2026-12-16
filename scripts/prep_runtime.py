@@ -28,7 +28,10 @@ def contents(directory):
     }
 
 
-def prepare(*, baseline=False, mode_b_rt=False, quick=False):
+def prepare(*, baseline=False, mode_b_rt=False, quick=False, extend=False, external_evaluation=False,
+            batch_rule=False):
+    if batch_rule and (baseline or not mode_b_rt):
+        raise ValueError('Rule-D requires the in-batch grading runtime')
     cache_name = 'mode_a_rt' if baseline else 'engine'
     cache = ROOT / '.runtime' / ('fast_rt' if quick else cache_name)
     cache.mkdir(parents=True, exist_ok=True)
@@ -47,11 +50,20 @@ def prepare(*, baseline=False, mode_b_rt=False, quick=False):
         if mode_b_rt:
             patches.append(DYNAMIC_SV_PATCH)
             shutil.copyfile(DYNAMIC_SV_PATCH.with_name('batch_cal.py'), package / 'engine' / 'batch_cal.py')
+        if batch_rule:
+            patches.append(DYNAMIC_SV_PATCH.with_name('batch_rule.patch'))
+            shutil.copyfile(DYNAMIC_SV_PATCH.with_name('batch_rule.py'), package / 'engine' / 'batch_rule.py')
         if baseline or mode_b_rt:
             patches.append(ACTOR_PATCH)
             shutil.copyfile(ACTOR_PATCH.with_suffix('.py'), package / 'engine' / 'linear_bwd.py')
         if quick:
             patches.append(QUICK_PATCH)
+        if extend or external_evaluation:
+            if quick or not (baseline or mode_b_rt):
+                raise ValueError('External evaluation requires formal vanilla or dynamic RT')
+            patches.append(ROOT / 'runtime/engine/eval_sep.patch')
+        if extend:
+            patches.append(ROOT / 'runtime/engine/continue_run.patch')
         for patch in patches:
             subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '--no-backup-if-mismatch',
                             '-s', '-p1', '-i', str(patch)], cwd=build, check=True)

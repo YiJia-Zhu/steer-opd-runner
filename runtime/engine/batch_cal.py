@@ -105,42 +105,104 @@ def filter_valid_refs(rollouts, questions, *, reference_health=None):
     return sorted(passing)
 
 
+def _verify_parse_and_grade_subprocess(ground_truth_boxed: str, model_output: str) -> str:
+    ""
+    from math_verify.grader import verify
+    from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig, parse
+
+    gold_targets = (LatexExtractionConfig(),)
+    pred_targets = (ExprExtractionConfig(), LatexExtractionConfig())
+    extracted_gold = parse(ground_truth_boxed, gold_targets)
+    extracted_pred = parse(model_output, pred_targets)
+    if not extracted_gold or not extracted_pred:
+        return 'invalid'
+    for p in extracted_pred:
+        if any(verify(g, p) for g in extracted_gold):
+            return 'correct'
+    return 'wrong'
+
+
+def grade_answer_status(text, gold, *, timeout=10.0):
+    ""
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+    from rt_core.aux_base import final_boxed_answer
+    from verl.utils.reward_score.math_verify import _get_pool
+
+    answer = final_boxed_answer(text)
+    if answer is None or not gold or not str(gold).strip():
+        return 'invalid'
+    ground_truth_boxed = '\\boxed{' + str(gold).strip() + '}'
+    try:
+        future = _get_pool().submit(_verify_parse_and_grade_subprocess, ground_truth_boxed, answer)
+        return str(future.result(timeout=timeout))
+    except (FuturesTimeoutError, Exception):
+        return 'invalid'
+
+
 def check_batch_outputs(rows, student_tokenizer, student_eos_ids, gold_by_qid, *,
-                                   teacher_passing_qids=None):
+                                   teacher_passing_qids=None, classify_wrong=False,
+                                   rep_max_pattern_size=None):
     ""
     from rt_core.engine.eval_proto import graded_correct, rollout_health
 
     t_pass = set(teacher_passing_qids) if teacher_passing_qids is not None else None
-    n_eos = n_correct = n_pos = n_rep = 0
+    n_eos = n_correct = n_pos = n_neg = n_invalid = n_rep = 0
     pos_qids = set()
+    neg_qids = set()
     paired_pos_qids = set()
     all_qids = set()
+    eos_set = set(student_eos_ids)
     for row in rows:
         qid = row['question_id']
         all_qids.add(qid)
         tokens = list(row['token_ids'])
         health = rollout_health(tokens, student_eos_ids, sampled_stop_id=row.get('sampled_stop_id'))
         is_eos = bool(health['normal_eos'])
+        is_rep = bool(health['repeated_without_eos'])
+        if not is_rep and rep_max_pattern_size is not None and int(rep_max_pattern_size) > int(REPETITION_DETECTION['max_pattern_size']):
+            if tail_keep_len(
+                tokens, eos_set, sampled_stop_id=row.get('sampled_stop_id'),
+                max_pattern_size=int(rep_max_pattern_size),
+            ) < len(tokens):
+                is_rep = True
         n_eos += int(is_eos)
-        n_rep += int(health['repeated_without_eos'])
+        n_rep += int(is_rep)
         gold = gold_by_qid.get(qid, '')
-        if gold and tokens:
-            text = student_tokenizer.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-            is_correct = bool(graded_correct(text, gold))
+        is_neg = False
+        if classify_wrong:
+            if is_eos and not is_rep and gold and tokens:
+                text = student_tokenizer.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                status = grade_answer_status(text, gold)
+                is_correct = status == 'correct'
+                is_neg = status == 'wrong'
+                if status == 'invalid':
+                    n_invalid += 1
+            else:
+                is_correct = False
+                n_invalid += 1
+            is_pos = bool(is_eos and not is_rep and is_correct)
         else:
-            is_correct = False
+            if gold and tokens:
+                text = student_tokenizer.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                is_correct = bool(graded_correct(text, gold))
+            else:
+                is_correct = False
+            is_pos = bool(is_eos and is_correct)
         n_correct += int(is_correct)
-        is_pos = bool(is_eos and is_correct)
         t_ok = True if t_pass is None else (qid in t_pass)
         n_pos += int(is_pos)
+        n_neg += int(is_neg)
         if is_pos:
             pos_qids.add(qid)
             if t_ok:
                 paired_pos_qids.add(qid)
+        if is_neg:
+            neg_qids.add(qid)
         row['cal_local_positive'] = is_pos
+        row['cal_local_negative'] = is_neg
         row['cal_local_normal_eos'] = is_eos
         row['sv_teacher_positive'] = t_ok
-    return {
+    stats = {
         'total': len(rows),
         'normal_eos': n_eos,
         'correct': n_correct,
@@ -150,6 +212,14 @@ def check_batch_outputs(rows, student_tokenizer, student_eos_ids, gold_by_qid, *
         'total_questions': len(all_qids),
         'repeated_without_eos': n_rep,
     }
+    if classify_wrong:
+        stats.update(
+            negative=n_neg,
+            invalid=n_invalid,
+            negative_questions=len(neg_qids),
+            mixed_questions=len(pos_qids & neg_qids),
+        )
+    return stats
 
 
 def reference_text(rollouts, qid, question):
@@ -457,10 +527,29 @@ _PAIR_OPERATORS = (
     'op_j',
     'op_k',
     'op_l',
+    'op_n',
 )
 
 
-def compute_batch_state(paired_means, *, layer, operator, alpha, prev_direction=None, paired_units=None):
+def history_displacement_from_means(s0_means, sk_means):
+    ""
+    common = sorted(s0_means.keys() & sk_means.keys())
+    if not common:
+        return None, {'history_common_q': 0, 'history_p_norm': 0.0}
+    m0 = torch.stack([s0_means[q].detach().cpu().float() for q in common]).mean(0)
+    mk = torch.stack([sk_means[q].detach().cpu().float() for q in common]).mean(0)
+    n0, nk = float(m0.norm().item()), float(mk.norm().item())
+    if not (math.isfinite(n0) and math.isfinite(nk)) or n0 <= 1e-8 or nk <= 1e-8:
+        return None, {'history_common_q': len(common), 'history_p_norm': 0.0}
+    p_k = mk / nk - m0 / n0
+    p_norm = float(p_k.norm().item())
+    if not math.isfinite(p_norm) or p_norm <= 1e-8:
+        return None, {'history_common_q': len(common), 'history_p_norm': 0.0}
+    return p_k, {'history_common_q': len(common), 'history_p_norm': round(p_norm, 6)}
+
+
+def compute_batch_state(paired_means, *, layer, operator, alpha, prev_direction=None, paired_units=None,
+                         history_displacement=None):
     valid = [means for means in paired_means if means is not None]
     differences = [torch.stack(means[:-1]).mean(0) - means[-1] for means in valid]
     summary = {'usable_questions': len(differences), 'raw_direction_norm': 0., 'injected': False}
@@ -484,6 +573,17 @@ def compute_batch_state(paired_means, *, layer, operator, alpha, prev_direction=
                                 fallback_prev_direction=True,
                             )
                             return {layer: (mu_t, mu_s)}, summary
+                    return {}, summary
+                if operator == 'op_n':
+                    gn, tn = mu_t.norm().item(), mu_s.norm().item()
+                    if math.isfinite(gn) and math.isfinite(tn) and gn > 1e-8 and tn > 1e-8 and alpha:
+                        summary.update(
+                            raw_direction_norm=gn,
+                            prototype_angle_deg=round(math.degrees(tn), 3),
+                            injected=True,
+                            fallback_prev_direction=True,
+                        )
+                        return {layer: (mu_t, mu_s)}, summary
                     return {}, summary
                 direction = mu_s - mu_t
                 norm = direction.norm().item()
@@ -511,15 +611,61 @@ def compute_batch_state(paired_means, *, layer, operator, alpha, prev_direction=
         us = mu_s / mu_s.norm().clamp_min(1e-8)
         cos_ts = max(-1.0, min(1.0, float(torch.dot(ut, us).item())))
         summary['prototype_angle_deg'] = round(math.degrees(math.acos(cos_ts)), 3)
-        if operator == 'op_l':
+        if operator in ('op_l', 'op_n'):
             if paired_units is None:
-                raise ValueError('op_l requires paired_units from collect_pair_states(..., return_token_units=True)')
+                raise ValueError(f'{operator} requires paired_units from collect_pair_states(..., return_token_units=True)')
             kappa, op_l_stats = estimate_op_l_gain(mu_t, mu_s, paired_units)
             summary.update(op_l_stats)
             if kappa <= 0.0:
                 summary['injected'] = False
                 return {}, summary
-            return {layer: (ut * kappa, us)}, summary
+            if operator == 'op_l':
+                return {layer: (ut * kappa, us)}, summary
+
+            g_k = ut - us
+            g_norm = float(g_k.norm().item())
+            theta = float(2.0 * math.atan2(float((us - ut).norm().item()), float((us + ut).norm().item())))
+            if not math.isfinite(g_norm) or g_norm < 1e-8 or not math.isfinite(theta) or theta <= 1e-8:
+                summary['injected'] = False
+                return {}, summary
+            if history_displacement is not None:
+                p_k = history_displacement.detach().cpu().float()
+                p_norm = float(p_k.norm().item())
+            else:
+                p_k = None
+                p_norm = 0.0
+            if p_k is None or not math.isfinite(p_norm) or p_norm <= 1e-8:
+                r_k = g_k
+                r_norm = g_norm
+                summary.update(
+                    history_mode='no_history_fallback_v5',
+                    history_cos_pg=None,
+                    history_r_over_g=1.0,
+                    history_axis_angle_deg=0.0,
+                )
+            else:
+                e_k = p_k / p_norm
+                cos_pg = float(torch.dot(g_k / g_norm, e_k).item())
+                r_k = g_k - float(torch.dot(g_k, e_k).item()) * e_k
+                r_norm = float(r_k.norm().item())
+                if not math.isfinite(r_norm) or r_norm <= 1e-8:
+                    summary.update(
+                        injected=False,
+                        history_mode='zero_residual_skip',
+                        history_cos_pg=round(cos_pg, 6),
+                        history_r_over_g=0.0,
+                        history_axis_angle_deg=90.0,
+                    )
+                    return {}, summary
+                cos_gr = max(-1.0, min(1.0, float(torch.dot(g_k / g_norm, r_k / r_norm).item())))
+                summary.update(
+                    history_mode='projected',
+                    history_cos_pg=round(cos_pg, 6),
+                    history_r_over_g=round(r_norm / g_norm, 6),
+                    history_axis_angle_deg=round(math.degrees(math.acos(cos_gr)), 3),
+                )
+            v_perp = -(r_k / r_norm)
+            return {layer: (g_k * kappa, v_perp * theta)}, summary
         return {layer: (mu_t, mu_s)}, summary
     return {layer: direction / norm if operator == 'op_a' else direction * alpha}, summary
 
@@ -1567,7 +1713,7 @@ def select_reference_vectors(bank_by_layer, *, variant, operator, alpha, cal_w2_
     }
 
 
-def tail_keep_len(tokens, eos_ids, *, sampled_stop_id=None):
+def tail_keep_len(tokens, eos_ids, *, sampled_stop_id=None, max_pattern_size=None):
     ""
 
 
@@ -1578,7 +1724,8 @@ def tail_keep_len(tokens, eos_ids, *, sampled_stop_id=None):
         return n
     repeats = REPETITION_DETECTION['min_count']
     min_w = REPETITION_DETECTION['min_pattern_size']
-    max_w = min(REPETITION_DETECTION['max_pattern_size'], n // repeats)
+    cap_w = int(max_pattern_size) if max_pattern_size is not None else int(REPETITION_DETECTION['max_pattern_size'])
+    max_w = min(cap_w, n // repeats)
     matched_w = None
     for width in range(min_w, max_w + 1):
         if tokens[-width * repeats:] == tokens[-width:] * repeats:
@@ -1592,7 +1739,7 @@ def tail_keep_len(tokens, eos_ids, *, sampled_stop_id=None):
     return start
 
 
-def build_tail_masks(response_mask_tensor, rows, student_eos_ids):
+def build_tail_masks(response_mask_tensor, rows, student_eos_ids, *, max_pattern_size=None):
     ""
     masks = torch.ones_like(response_mask_tensor, dtype=torch.bool)
     eos_set = set(student_eos_ids)
@@ -1604,7 +1751,10 @@ def build_tail_masks(response_mask_tensor, rows, student_eos_ids):
         tokens = row['token_ids']
         n = len(tokens)
         total_toks += n
-        keep = tail_keep_len(tokens, eos_set, sampled_stop_id=row.get('sampled_stop_id'))
+        keep = tail_keep_len(
+            tokens, eos_set, sampled_stop_id=row.get('sampled_stop_id'),
+            max_pattern_size=max_pattern_size,
+        )
         if keep < n:
             masks[i, keep:n] = False
             masked_trajs += 1
@@ -1620,6 +1770,523 @@ def build_tail_masks(response_mask_tensor, rows, student_eos_ids):
         'masked_token_fraction': round(masked_toks / total_toks, 6) if total_toks else 0.0,
     }
     return masks, stats
+
+
+def mask_selected(base_masks, rows):
+    ""
+    masks = base_masks.clone().bool()
+    wrong_trajs = 0
+    for i, row in enumerate(rows):
+        if row.get('cal_local_negative', False):
+            wrong_trajs += 1
+        else:
+            masks[i].fill_(False)
+    stats = {
+        'trajectories': len(rows),
+        'selected_rows': wrong_trajs,
+        'kept_mask_positions': int(masks.sum().item()),
+    }
+    return masks, stats
+
+
+def collect_group_means(engine, teacher_tokenizer, student_tokenizer, groups, *,
+                                      layer, hidden_size, max_context_len, prefix_tokens=None):
+    ""
+    from easysteer.capture import capture
+    from vllm.capture import SelectSpec
+
+    prefix_key = int(prefix_tokens) if prefix_tokens else None
+    work = []
+    for group in groups:
+        pos_rows = [r for r in group if r.get('cal_local_positive')]
+        neg_rows = [r for r in group if r.get('cal_local_negative')]
+        if not pos_rows or not neg_rows:
+            continue
+        qid = group[0]['question_id']
+        prompt = prompt_text(teacher_tokenizer, group[0]['question'], enable_thinking=False)
+        for label, subset in (('pos', pos_rows), ('neg', neg_rows)):
+            texts = student_tokenizer.batch_decode(
+                [r['source_token_ids'] for r in subset],
+                skip_special_tokens=True, clean_up_tokenization_spaces=False,
+            )
+            for answer in texts:
+                item = encode_answer(teacher_tokenizer, prompt, answer, max_context_len)
+                if not item['response_ids']:
+                    continue
+                resp_start = len(item['prompt_ids'])
+                resp_end = (min(len(item['input_ids']), resp_start + prefix_key)
+                            if prefix_key else len(item['input_ids']))
+                tokens = item['input_ids'][:resp_end]
+                positions = list(range(resp_start, resp_end))
+                work.append((qid, label, tokens, positions))
+    if not work:
+        return {}, {}, 0.0
+
+    scheduler = engine.llm_engine.vllm_config.scheduler_config
+    pos_by_q = defaultdict(list)
+    neg_by_q = defaultdict(list)
+    norm_sum = 0.0
+    norm_count = 0
+    for start in range(0, len(work), 16):
+        chunk = work[start : start + 16]
+        budgets = capture_budgets(
+            sum(len(pos) for _, _, _, pos in chunk), hidden_size, 1, scheduler.max_num_batched_tokens,
+        )
+        result = capture(
+            engine,
+            [{'prompt_token_ids': tok} for _, _, tok, _ in chunk],
+            max_tokens=1, layers=[layer], dtype='bfloat16', steering=False, seed=42,
+            repetition_detection=vllm_repetition_detection(),
+            per_prompt_selects=[SelectSpec(prompt_positions=pos) for _, _, _, pos in chunk],
+            **budgets,
+        )
+        for i, (qid, label, tokens, positions) in enumerate(chunk):
+            states = result.sample(i)[layer].detach().cpu().float()
+            if states.shape != (len(positions), hidden_size) or not torch.isfinite(states).all():
+                raise ValueError('Student contrastive capture returned invalid activations')
+            norm_sum += float(states.norm(dim=-1).sum().item())
+            norm_count += int(states.shape[0])
+            mean_vec = states.mean(0)
+            if label == 'pos':
+                pos_by_q[qid].append(mean_vec)
+            else:
+                neg_by_q[qid].append(mean_vec)
+    mean_h_norm = norm_sum / norm_count if norm_count else 0.0
+    return dict(pos_by_q), dict(neg_by_q), float(mean_h_norm)
+
+
+def compute_group_delta(pos_by_q, neg_by_q, mean_h_norm, *, layer, mode, alpha):
+    ""
+
+
+
+
+
+
+    if mode not in ('measure_only', 'grp_01', 'grp_02'):
+        raise ValueError(f'Unknown item_group: {mode}')
+    mixed = sorted(pos_by_q.keys() & neg_by_q.keys())
+    summary = {
+        'item_group': mode,
+        'mixed_questions': len(mixed),
+        'r_norm': 0.0,
+        'mean_h_norm': round(float(mean_h_norm), 4),
+        'rel_perturb': 0.0,
+        'recommended_alpha_5pct': None,
+        'injected': False,
+    }
+    if not mixed:
+        return {}, summary
+    diffs = []
+    for q in mixed:
+        u_pos = torch.stack(pos_by_q[q]).mean(0).float()
+        u_neg = torch.stack(neg_by_q[q]).mean(0).float()
+        diffs.append(u_neg - u_pos)
+    r_k = torch.stack(diffs).mean(0)
+    r_norm = float(r_k.norm().item())
+    if not math.isfinite(r_norm):
+        raise ValueError('Nonfinite student contrastive r_k direction')
+    summary['r_norm'] = round(r_norm, 6)
+    if mean_h_norm > 1e-8 and r_norm > 1e-8:
+        summary['rel_perturb'] = round(float(alpha) * r_norm / float(mean_h_norm), 6)
+        summary['recommended_alpha_5pct'] = round(0.05 * float(mean_h_norm) / r_norm, 6)
+    if mode == 'measure_only' or r_norm < 1e-8 or not float(alpha):
+        return {}, summary
+    sign = 1.0 if mode == 'grp_01' else -1.0
+    summary['injected'] = True
+    return {layer: (sign * float(alpha)) * r_k}, summary
+
+
+def compute_item_vals(pos_by_q, neg_by_q, all_qids):
+    ""
+
+
+
+
+    mixed = sorted(pos_by_q.keys() & neg_by_q.keys())
+    d_by_q = {}
+    for q in mixed:
+        mp = torch.stack(pos_by_q[q]).mean(0).float()
+        mn = torch.stack(neg_by_q[q]).mean(0).float()
+        np_, nn_ = float(mp.norm().item()), float(mn.norm().item())
+        if math.isfinite(np_) and math.isfinite(nn_) and np_ > 1e-8 and nn_ > 1e-8:
+            d_by_q[q] = (mp / np_) - (mn / nn_)
+    usable_mixed = sorted(d_by_q.keys())
+    if not usable_mixed:
+        return {q: None for q in all_qids}, {
+            'mixed_questions': 0, 'fallback_questions': len(all_qids), 'total_d_norm': 0.0,
+        }
+    total_d = torch.stack([d_by_q[q] for q in usable_mixed]).sum(0)
+    v_by_q = {}
+    fallbacks = 0
+    for q in all_qids:
+        rem = (total_d - d_by_q[q]) if q in d_by_q else total_d
+        rn = float(rem.norm().item())
+        if math.isfinite(rn) and rn >= 1e-8:
+            v_by_q[q] = rem / rn
+        else:
+            v_by_q[q] = None
+            fallbacks += 1
+    summary = {
+        'mixed_questions': len(usable_mixed),
+        'fallback_questions': fallbacks,
+        'total_questions': len(all_qids),
+        'total_d_norm': round(float(total_d.norm().item()), 6),
+    }
+    return v_by_q, summary
+
+
+def collect_item_vals(engine, rows, eos_ids, *, layer, hidden_size, chunk_size=16):
+    ""
+
+
+
+
+    from easysteer.capture import capture
+    from vllm.capture import SelectSpec
+
+    eos_set = set(eos_ids)
+    active_indices = [i for i, r in enumerate(rows) if r['token_ids']]
+    scheduler = engine.llm_engine.vllm_config.scheduler_config
+
+    unit_states = [None] * len(rows)
+    pos_by_q = defaultdict(list)
+    neg_by_q = defaultdict(list)
+
+    for start in range(0, len(active_indices), chunk_size):
+        chunk_idx = active_indices[start : start + chunk_size]
+        cap_inputs = []
+        cap_selects = []
+        tok_count = 0
+        for idx in chunk_idx:
+            r = rows[idx]
+            p_len = len(r['prompt_token_ids'])
+            r_len = len(r['token_ids'])
+            cap_inputs.append({'prompt_token_ids': r['prompt_token_ids'] + r['token_ids']})
+            cap_selects.append(SelectSpec(prompt_positions=list(range(p_len, p_len + r_len))))
+            tok_count += r_len
+        budgets = capture_budgets(tok_count, hidden_size, 1, scheduler.max_num_batched_tokens)
+        result = capture(
+            engine, cap_inputs, max_tokens=1, layers=[layer], dtype='bfloat16',
+            steering=False, seed=42, repetition_detection=vllm_repetition_detection(),
+            per_prompt_selects=cap_selects, **budgets,
+        )
+        for j, idx in enumerate(chunk_idx):
+            r = rows[idx]
+            h = result.sample(j)[layer].detach().cpu().float()
+            if h.shape != (len(r['token_ids']), hidden_size) or not torch.isfinite(h).all():
+                raise ValueError('Filter-B L35 capture returned invalid teacher activations')
+
+            body_end = len(r['token_ids'])
+            while body_end > 0 and r['token_ids'][body_end - 1] in eos_set:
+                body_end -= 1
+            if body_end > 0:
+                if r.get('cal_local_positive'):
+                    pos_by_q[r['question_id']].append(h[:body_end].mean(0))
+                elif r.get('cal_local_negative'):
+                    neg_by_q[r['question_id']].append(h[:body_end].mean(0))
+            u_h = (h / h.norm(dim=-1, keepdim=True).clamp_min(1e-8)).to(torch.bfloat16)
+            unit_states[idx] = u_h
+
+    all_qids = sorted({r['question_id'] for r in rows})
+    v_by_q, summary = compute_item_vals(pos_by_q, neg_by_q, all_qids)
+    projections = []
+    for idx, r in enumerate(rows):
+        u_h = unit_states[idx]
+        v_q = v_by_q.get(r['question_id'])
+        if u_h is None or v_q is None:
+            projections.append(torch.empty(0, dtype=torch.float32))
+        else:
+            projections.append((u_h.float() @ v_q).float())
+            unit_states[idx] = None
+    return projections, summary
+
+
+def collect_group_units(engine, teacher_tokenizer, student_tokenizer, groups, *,
+                                      layer, hidden_size, max_context_len, prefix_tokens=None):
+    ""
+    from easysteer.capture import capture
+    from vllm.capture import SelectSpec
+
+    prefix_key = int(prefix_tokens) if prefix_tokens else None
+    work = []
+    for group in groups:
+        pos_rows = [r for r in group if r.get('cal_local_positive')]
+        neg_rows = [r for r in group if r.get('cal_local_negative')]
+        if not pos_rows or not neg_rows:
+            continue
+        qid = group[0]['question_id']
+        prompt = prompt_text(teacher_tokenizer, group[0]['question'], enable_thinking=False)
+        for label, subset in (('pos', pos_rows), ('neg', neg_rows)):
+            texts = student_tokenizer.batch_decode(
+                [r['source_token_ids'] for r in subset],
+                skip_special_tokens=True, clean_up_tokenization_spaces=False,
+            )
+            for answer in texts:
+                item = encode_answer(teacher_tokenizer, prompt, answer, max_context_len)
+                if not item['response_ids']:
+                    continue
+                resp_start = len(item['prompt_ids'])
+                resp_end = (min(len(item['input_ids']), resp_start + prefix_key)
+                            if prefix_key else len(item['input_ids']))
+                tokens = item['input_ids'][:resp_end]
+                positions = list(range(resp_start, resp_end))
+                work.append((qid, label, tokens, positions))
+    if not work:
+        return {}, {}, {}, {}, 0.0
+
+    scheduler = engine.llm_engine.vllm_config.scheduler_config
+    pos_means = defaultdict(list)
+    neg_means = defaultdict(list)
+    pos_units = defaultdict(list)
+    neg_units = defaultdict(list)
+    norm_sum = 0.0
+    norm_count = 0
+    for start in range(0, len(work), 16):
+        chunk = work[start : start + 16]
+        budgets = capture_budgets(
+            sum(len(pos) for _, _, _, pos in chunk), hidden_size, 1, scheduler.max_num_batched_tokens,
+        )
+        result = capture(
+            engine,
+            [{'prompt_token_ids': tok} for _, _, tok, _ in chunk],
+            max_tokens=1, layers=[layer], dtype='bfloat16', steering=False, seed=42,
+            repetition_detection=vllm_repetition_detection(),
+            per_prompt_selects=[SelectSpec(prompt_positions=pos) for _, _, _, pos in chunk],
+            **budgets,
+        )
+        for i, (qid, label, tokens, positions) in enumerate(chunk):
+            states = result.sample(i)[layer].detach().cpu().float()
+            if states.shape != (len(positions), hidden_size) or not torch.isfinite(states).all():
+                raise ValueError('Rule-C student contrastive capture returned invalid activations')
+            norms = states.norm(dim=-1, keepdim=True)
+            norm_sum += float(norms.sum().item())
+            norm_count += int(states.shape[0])
+            mean_vec = states.mean(0)
+            unit_toks = (states / norms.clamp_min(1e-8)).to(torch.bfloat16)
+            if label == 'pos':
+                pos_means[qid].append(mean_vec)
+                pos_units[qid].append(unit_toks)
+            else:
+                neg_means[qid].append(mean_vec)
+                neg_units[qid].append(unit_toks)
+    mean_h_norm = norm_sum / norm_count if norm_count else 0.0
+    return dict(pos_means), dict(neg_means), dict(pos_units), dict(neg_units), float(mean_h_norm)
+
+
+class BatchQueue:
+    ""
+
+    def __init__(self, *, max_questions=32, min_questions=4, m0=8.0, stale_gamma=0.85, max_stale=8):
+        self.max_questions = int(max_questions)
+        self.min_questions = int(min_questions)
+        self.m0 = float(m0)
+        self.stale_gamma = float(stale_gamma)
+        self.max_stale = int(max_stale)
+        self.entries = []
+        self.stale_steps = 0
+
+    def update_and_compute(self, pos_means, neg_means, pos_units, neg_units, *, layer, alpha):
+        ""
+        mixed_now = sorted(pos_means.keys() & neg_means.keys() & pos_units.keys() & neg_units.keys())
+        added = 0
+        for q in mixed_now:
+            mp = torch.stack(pos_means[q]).mean(0).float()
+            mn = torch.stack(neg_means[q]).mean(0).float()
+            np_, nn_ = float(mp.norm().item()), float(mn.norm().item())
+            if not (math.isfinite(np_) and math.isfinite(nn_) and np_ > 1e-8 and nn_ > 1e-8):
+                continue
+            up = mp / np_
+            un = mn / nn_
+
+            self.entries = [e for e in self.entries if e[0] != q]
+            self.entries.append((q, up, un, pos_units[q], neg_units[q]))
+            added += 1
+        if len(self.entries) > self.max_questions:
+            self.entries = self.entries[-self.max_questions:]
+
+        if added > 0:
+            self.stale_steps = 0
+        else:
+            self.stale_steps += 1
+
+        n_buf = len(self.entries)
+        summary = {
+            'item_group': 'grp_03',
+            'mixed_questions_batch': added,
+            'queue_size': n_buf,
+            'queue_max': self.max_questions,
+            'stale_steps': self.stale_steps,
+            'theta_global_deg': 0.0,
+            'op_l_gain': 0.0,
+            'op_l_sep': 0.0,
+            'op_l_delta': 0.0,
+            's_conf': 0.0,
+            'effective_alpha': 0.0,
+            'injected': False,
+            'fallback_reason': None,
+        }
+        if n_buf < self.min_questions:
+            summary['fallback_reason'] = 'queue_below_min_questions'
+            return {}, 0.0, summary
+        if self.stale_steps > self.max_stale:
+            summary['fallback_reason'] = 'queue_stale_expired'
+            return {}, 0.0, summary
+
+        u_pos_stack = torch.stack([e[1] for e in self.entries]).mean(0).float()
+        u_neg_stack = torch.stack([e[2] for e in self.entries]).mean(0).float()
+        up_n, un_n = float(u_pos_stack.norm().item()), float(u_neg_stack.norm().item())
+        if not (math.isfinite(up_n) and math.isfinite(un_n) and up_n > 1e-8 and un_n > 1e-8):
+            summary['fallback_reason'] = 'sv_degenerated'
+            return {}, 0.0, summary
+        u_plus = u_pos_stack / up_n
+        u_minus = u_neg_stack / un_n
+        chord = u_plus - u_minus
+        chord_n = float(chord.norm().item())
+        if not math.isfinite(chord_n) or chord_n < 1e-8:
+            summary['fallback_reason'] = 'sv_degenerated'
+            return {}, 0.0, summary
+        theta_rad = 2.0 * math.atan2(chord_n, float((u_plus + u_minus).norm().item()))
+        summary['theta_global_deg'] = round(math.degrees(theta_rad), 4)
+
+
+        m1_p, m2_p, m1_n, m2_n = [], [], [], []
+        for _, _, _, pu_list, nu_list in self.entries:
+            qp1, qp2 = [], []
+            for ut in pu_list:
+                mv = ut.float() @ chord
+                qp1.append(float(mv.mean().item()))
+                qp2.append(float((mv * mv).mean().item()))
+            qn1, qn2 = [], []
+            for ut in nu_list:
+                mv = ut.float() @ chord
+                qn1.append(float(mv.mean().item()))
+                qn2.append(float((mv * mv).mean().item()))
+            if qp1 and qn1:
+                m1_p.append(sum(qp1) / len(qp1))
+                m2_p.append(sum(qp2) / len(qp2))
+                m1_n.append(sum(qn1) / len(qn1))
+                m2_n.append(sum(qn2) / len(qn2))
+        if not m1_p:
+            summary['fallback_reason'] = 'sv_degenerated'
+            return {}, 0.0, summary
+        mu_p = sum(m1_p) / len(m1_p)
+        mu_n = sum(m1_n) / len(m1_n)
+        var_p = max(0.0, sum(m2_p) / len(m2_p) - mu_p * mu_p)
+        var_n = max(0.0, sum(m2_n) / len(m2_n) - mu_n * mu_n)
+        var_pool = 0.5 * (var_p + var_n)
+        delta_m = mu_p - mu_n
+        summary['op_l_delta'] = round(delta_m, 6)
+        if delta_m <= 1e-8 or var_pool <= 1e-12:
+            summary['fallback_reason'] = 'sv_degenerated'
+            return {}, 0.0, summary
+        kappa_lda = delta_m / var_pool
+        d_prime = delta_m / math.sqrt(var_pool)
+        if not math.isfinite(kappa_lda) or kappa_lda <= 0.0:
+            summary['fallback_reason'] = 'sv_degenerated'
+            return {}, 0.0, summary
+
+        s_conf = (n_buf / (n_buf + self.m0)) * (self.stale_gamma ** self.stale_steps)
+        eff_alpha = max(0.0, min(1.0, float(alpha) * s_conf))
+        summary['op_l_gain'] = round(kappa_lda, 4)
+        summary['op_l_sep'] = round(d_prime, 4)
+        summary['s_conf'] = round(s_conf, 5)
+        summary['effective_alpha'] = round(eff_alpha, 5)
+        if eff_alpha <= 0.0:
+            summary['fallback_reason'] = 'zero_alpha'
+            return {}, 0.0, summary
+
+        summary['injected'] = True
+        return {layer: (u_plus * float(kappa_lda), u_minus)}, eff_alpha, summary
+
+
+def route_batch(batch, rows, *, branch_weight, denom_ref=40000):
+    ""
+
+
+
+
+
+
+
+
+    tensors = batch.batch
+    adv = tensors['advantages'].clone()
+    eff_mask = tensors['response_mask'].bool().clone()
+    lengths = tensors['attention_mask'][:, -tensors['responses'].shape[1]:].sum(-1).tolist()
+
+    by_q = defaultdict(list)
+    for row in rows:
+        by_q[row['question_id']].append(row)
+    r_bar_by_q = {
+        qid: sum(1.0 for r in q_rows if r.get('cal_local_positive', False)) / max(len(q_rows), 1)
+        for qid, q_rows in by_q.items()
+    }
+
+    branch_a_trajs = 0
+    branch_a_tokens = 0
+    pos_allright_skipped = 0
+    branch_b_trajs = 0
+    branch_b_tokens = 0
+    inv_trajs = 0
+    pos_adv_sum = 0.0
+
+    for i, (row, length) in enumerate(zip(rows, lengths, strict=True)):
+        length = int(length)
+        if row.get('cal_local_positive', False):
+            r_bar = r_bar_by_q[row['question_id']]
+            pos_adv = float(branch_weight) * (1.0 - r_bar)
+            if pos_adv > 1e-8 and length > 0:
+                eff_mask[i].fill_(False)
+                eff_mask[i, :length] = True
+                adv[i].fill_(0.0)
+                adv[i, :length] = pos_adv
+                branch_a_trajs += 1
+                branch_a_tokens += length
+                pos_adv_sum += pos_adv
+            else:
+                eff_mask[i].fill_(False)
+                adv[i].fill_(0.0)
+                pos_allright_skipped += 1
+        elif row.get('cal_local_negative', False):
+            ntok = int(eff_mask[i].sum().item())
+            if ntok > 0:
+                branch_b_trajs += 1
+                branch_b_tokens += ntok
+        else:
+            eff_mask[i].fill_(False)
+            adv[i].fill_(0.0)
+            inv_trajs += 1
+
+    total_valid = int(eff_mask.sum().item())
+    denom_ref_val = int(denom_ref) if denom_ref else 0
+    denom_scale = 1.0
+    if 0 < total_valid < denom_ref_val:
+        denom_scale = float(total_valid) / float(denom_ref_val)
+        adv = adv * denom_scale
+
+    adv = adv.detach()
+    tensors['advantages'] = adv
+    tensors['returns'] = adv.clone()
+    tensors['token_level_scores'] = adv.clone()
+    tensors['token_level_rewards'] = adv.clone()
+    tensors['response_mask'] = eff_mask.to(tensors['response_mask'].dtype)
+    batch.meta_info['rt_core_valid_tokens'] = total_valid
+
+    return {
+        'branch_weight': float(branch_weight),
+        'denom_ref': denom_ref_val,
+        'denom_scale': round(denom_scale, 6),
+        'branch_a_trajectories': branch_a_trajs,
+        'branch_a_tokens': branch_a_tokens,
+        'pos_allright_skipped': pos_allright_skipped,
+        'mean_pos_adv': round(pos_adv_sum / branch_a_trajs, 5) if branch_a_trajs else 0.0,
+        'neg_rt_trajectories': branch_b_trajs,
+        'branch_b_tokens': branch_b_tokens,
+        'invalid_trajectories': inv_trajs,
+        'total_valid_tokens': total_valid,
+    }
+
 
 
 

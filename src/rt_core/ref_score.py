@@ -43,10 +43,10 @@ def load_text_scorer(model_path, codec, other_codec=None):
     owner = factory.from_pretrained(model_path, local_files_only=True, dtype=torch.bfloat16,
         device_map="balanced" if torch.cuda.device_count() > 1 else "cuda:0", attn_implementation="sdpa")
     model = TextScoringModel(owner).eval().requires_grad_(False)
-    model._opd_vocab_size = codec.support_size
+    model._rt_vocab_size = codec.support_size
     model._defined_vocab_size = codec.support_size
     if len(codec.valid_ids) != codec.support_size:
-        model._opd_valid_output_ids = codec.valid_ids
+        model._rt_valid_output_ids = codec.valid_ids
     model._input_device = model.model.get_input_embeddings().weight.device
     return model
 

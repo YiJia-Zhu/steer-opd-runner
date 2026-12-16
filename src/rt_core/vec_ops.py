@@ -16,6 +16,8 @@ _UNIT_OPERATORS = (
     "op_m",
     "op_k",
     "op_l",
+    "op_n",
+    "op_o",
 )
 
 
@@ -93,6 +95,81 @@ def op_l(hidden, mu_t, mu_s, alpha, kappa=30.0):
     fraction = (float(alpha) * w * theta / phi.clamp_min(eps)).clamp(0.0, 1.0)
     fraction = torch.where(valid_h & (w > 0), fraction, torch.zeros_like(fraction))
     return slerp(hidden, axis, fraction)
+
+
+def op_n(hidden, gate_vec, theta_target, alpha):
+    ""
+
+
+
+
+
+
+
+
+
+
+    validate_operator("op_n", alpha)
+    if alpha == 0:
+        return hidden
+    dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+    eps = torch.finfo(dtype).eps
+    h = hidden.to(dtype)
+    gv = gate_vec.to(device=h.device, dtype=dtype)
+    tt = theta_target.to(device=h.device, dtype=dtype)
+    gv_norm = gv.norm()
+    theta = tt.norm()
+    if (not torch.isfinite(gv_norm) or not torch.isfinite(theta)
+            or float(gv_norm) <= eps or float(theta) <= eps):
+        return hidden
+    v_perp = tt / theta
+    h_norm = h.norm(dim=-1, keepdim=True)
+    valid_h = h_norm > eps
+    u_h = h / h_norm.clamp_min(eps)
+    kappa_margin = (u_h * gv).sum(dim=-1, keepdim=True)
+    p_t = torch.sigmoid(kappa_margin)
+    w = (2.0 * p_t - 1.0).clamp_min(0.0)
+    phi = torch.acos((u_h * v_perp).sum(dim=-1, keepdim=True).clamp(-1.0, 1.0))
+    fraction = (float(alpha) * w * theta / phi.clamp_min(eps)).clamp(0.0, 1.0)
+    fraction = torch.where(valid_h & (w > 0), fraction, torch.zeros_like(fraction))
+    return slerp(hidden, v_perp, fraction)
+
+
+def op_o(hidden, mu_src, mu_dst, alpha, kappa=30.0, beta=0.0):
+    ""
+
+
+
+
+
+
+
+
+    validate_operator("op_o", alpha)
+    if isinstance(kappa, bool) or not math.isfinite(kappa) or kappa < 0:
+        raise ValueError("OpL gain must be finite and nonnegative")
+    if alpha == 0 or kappa == 0:
+        return hidden
+    dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
+    eps = torch.finfo(dtype).eps
+    h = hidden.to(dtype)
+    src = mu_src.to(device=h.device, dtype=dtype)
+    dst = mu_dst.to(device=h.device, dtype=dtype)
+    sn, dn = src.norm(), dst.norm()
+    if not torch.isfinite(sn) or not torch.isfinite(dn) or float(sn) <= eps or float(dn) <= eps:
+        return hidden
+    u_src = src / sn
+    u_dst = dst / dn
+    if not torch.isfinite((u_dst - u_src).norm()) or float((u_dst - u_src).norm()) < 1e-8:
+        return hidden
+    h_norm = h.norm(dim=-1, keepdim=True)
+    valid_h = h_norm > eps
+    u_h = h / h_norm.clamp_min(eps)
+    margin = (u_h * (u_src - u_dst)).sum(dim=-1, keepdim=True)
+    delta = torch.tanh(0.5 * float(kappa) * margin)
+    fraction = (float(alpha) * delta).clamp(0.0, 1.0)
+    fraction = torch.where(valid_h & (delta > float(beta)), fraction, torch.zeros_like(fraction))
+    return slerp(hidden, u_dst, fraction)
 
 
 def slerp(hidden, direction, alpha):

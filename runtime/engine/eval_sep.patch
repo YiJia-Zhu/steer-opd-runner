@@ -1,0 +1,9 @@
+--- a/src/rt_core/engine/plan_builder.py
++++ b/src/rt_core/engine/plan_builder.py
+@@ -304,2 +304,6 @@
+         _, plan['evaluation'] = evaluation_rows(validation, metadata)
++
++    plan['automatic_evaluation'] = False
++    plan.pop('evaluation_response_format', None)
++    plan['external_evaluation'] = experiment['evaluation']
+     plan['implementation_sha256'] = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()

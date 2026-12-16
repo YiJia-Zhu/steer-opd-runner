@@ -106,7 +106,7 @@ def score_hidden(model, hidden, k=16, candidates=None, chunk=128, sampled=None, 
             if valid is None or valid.shape != (support,) or valid.device != logits.device:
                 valid = torch.zeros(support, dtype=torch.bool, device=logits.device)
                 valid[torch.as_tensor(valid_ids, device=logits.device)] = True
-                model._opd_valid_output_mask = valid
+                model._rt_valid_output_mask = valid
             supported = supported.masked_fill(~valid, -1e30)
         lp = supported.log_softmax(-1)
         if include_entropy:
