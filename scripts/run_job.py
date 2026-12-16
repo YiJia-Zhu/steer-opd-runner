@@ -31,7 +31,7 @@ def validate_config(config):
     if 'actor_rope_fp32' in training and (type(training['actor_rope_fp32']) is not bool or method == 'mode_c'):
         raise ValueError('actor_rope_fp32 requires a boolean and a vanilla or dynamic run')
     aux_rules = ('aux_a', 'aux_b', 'aux_c', 'aux_d',
-                 'aux_e', 'aux_f', 'aux_g')
+                 'aux_e', 'aux_f', 'aux_g', 'aux_h')
     if 'batch_rule' in training and type(training['batch_rule']) is not bool and training['batch_rule'] not in (
             'smooth', 'odds', 'ties', *aux_rules):
         raise ValueError('Unsupported training.batch_rule')
