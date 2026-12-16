@@ -77,7 +77,8 @@ def adjust_batch(batch, rows, *, group_size, rule=True):
     )
 
 
-EXTRA_RULES = ('aux_a', 'aux_b', 'aux_c', 'aux_d', 'aux_e')
+EXTRA_RULES = ('aux_a', 'aux_b', 'aux_c', 'aux_d', 'aux_e',
+                  'aux_f')
 
 
 def aux_index(path):
@@ -230,6 +231,8 @@ def score_aux_requests(engine, tasks):
 
 def adjust_value_d(a, b, rule):
     ""
+    if rule == 'aux_f':
+        return a - torch.minimum(a.abs(), (-b).clamp_min(0))
     if rule == 'aux_a':
         return torch.clamp(a, min=b.clamp_max(0), max=b.clamp_min(0))
     mean = (a + b) * 0.5
