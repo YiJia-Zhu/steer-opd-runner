@@ -74,11 +74,11 @@ def load_benchmark_rows(selected_names=None):
     return rows
 
 
-def render_prompt(tokenizer, row):
+def render_prompt(tokenizer, row, *, enable_thinking=False):
     if row.get('messages'):
         return tokenizer.apply_chat_template(row['messages'], tokenize=False, add_generation_prompt=True,
-                                             enable_thinking=False)
-    return prompt_text(tokenizer, row['question'], enable_thinking=False)
+                                             enable_thinking=enable_thinking)
+    return prompt_text(tokenizer, row['question'], enable_thinking=enable_thinking)
 
 
 def main():
@@ -86,6 +86,8 @@ def main():
     parser.add_argument('--run-dir', type=Path, required=True,
                         help="")
     parser.add_argument('--step', type=int, default=None)
+    parser.add_argument('--initial-thinking', action='store_true',
+                        help="")
     parser.add_argument('--checkpoint-dir', type=Path, default=None,
                         help="")
     parser.add_argument('--output', type=Path, required=True)
@@ -93,6 +95,8 @@ def main():
     parser.add_argument('--benchmarks', default='MATH-100,AIME2025',
                         help="")
     args = parser.parse_args()
+    if args.initial_thinking and (args.step != 0 or args.checkpoint_dir is not None):
+        parser.error('--initial-thinking requires --step 0 and the original student')
     if args.checkpoint_dir is None and args.step is None:
         parser.error('--step is required unless --checkpoint-dir is set')
     valid_names = [s[0] for s in (*SUITES, *EXTRA_SUITES)]
@@ -149,6 +153,8 @@ def main():
         'repetition_detection': REPETITION_DETECTION,
     }
     rows = load_benchmark_rows(selected_names)
+    if args.initial_thinking:
+        params_meta['enable_thinking'] = True
     if set(selected_names).intersection(EXTRAS):
         params_meta.update(schema='dapo_extended_v1', rows_sha256=digest(rows),
                            grading_sha256=file_sha256(Path(__file__).with_name('eval_tasks.py')))
@@ -169,7 +175,8 @@ def main():
         packed = read_json(raw)
     else:
         packed = generate(rows, seeds, tokenizer_path, rollout, sampling, plan, standalone_ckpt,
-                          receipt if standalone_ckpt else None, identity, eval_step)
+                          receipt if standalone_ckpt else None, identity, eval_step,
+                          enable_thinking=args.initial_thinking)
         atomic_json(raw, packed)
         generated.commit([raw], trajectories=len(packed))
 
@@ -201,6 +208,8 @@ def main():
         'presence_penalty': args.presence_penalty,
         'benchmarks': {},
     }
+    if args.initial_thinking:
+        summary['enable_thinking'] = True
     for bname, count, samples, metric in (*SUITES, *EXTRA_SUITES):
         if bname not in selected_names:
             continue
@@ -233,13 +242,14 @@ def main():
     print(json.dumps(summary, indent=2), flush=True)
 
 
-def generate(rows, seeds, tokenizer_path, rollout, sampling, plan, standalone_ckpt, receipt, identity, eval_step):
+def generate(rows, seeds, tokenizer_path, rollout, sampling, plan, standalone_ckpt, receipt, identity, eval_step,
+             *, enable_thinking=False):
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
     prompts = [
-        tokenizer.encode(render_prompt(tokenizer, r), add_special_tokens=False)
+        tokenizer.encode(render_prompt(tokenizer, r, enable_thinking=enable_thinking), add_special_tokens=False)
         for r in rows
     ]
 
