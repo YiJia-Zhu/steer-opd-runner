@@ -33,11 +33,35 @@ def _outer_rotary(self, x, position_ids):
     return (angles.cos() * self.attention_scaling).to(x.dtype), (angles.sin() * self.attention_scaling).to(x.dtype)
 
 
+@torch.no_grad()
+def _olmo_rotary(self, x, position_ids, layer_type):
+    ""
+    freq = getattr(self, f'{layer_type}_inv_freq').to(device=x.device, dtype=torch.float32)
+    scale = getattr(self, f'{layer_type}_attention_scaling')
+    phase = freq[None, None, :] * position_ids.float()[:, :, None]
+    angles = torch.cat((phase, phase), dim=-1)
+    return angles.cos() * scale, angles.sin() * scale
+
+
 def configure_actor_rope(model):
     ""
     from types import MethodType
+    from transformers.models.granite.modeling_granite import GraniteRotaryEmbedding
+    from transformers.models.olmo3.modeling_olmo3 import Olmo3RotaryEmbedding
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2RotaryEmbedding
     from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
-    modules = [m for m in model.modules() if isinstance(m, Qwen3RotaryEmbedding)]
-    if len(modules) != 1 or modules[0].rope_type != 'default' or modules[0].inv_freq.dtype != torch.float32:
-        raise ValueError('Expected one default Qwen3 RoPE module with FP32 inverse frequencies')
-    modules[0].forward = MethodType(_outer_rotary, modules[0])
+    supported = (Qwen3RotaryEmbedding, Qwen2RotaryEmbedding, GraniteRotaryEmbedding, Olmo3RotaryEmbedding)
+    modules = [m for m in model.modules() if isinstance(m, supported)]
+    if len(modules) != 1:
+        raise ValueError('Expected one supported RoPE module')
+    module = modules[0]
+    if isinstance(module, Olmo3RotaryEmbedding):
+        if module.rope_type != {'full_attention': 'yarn', 'sliding_attention': 'default'} or any(
+            getattr(module, f'{k}_inv_freq').dtype != torch.float32 for k in module.layer_types
+        ):
+            raise ValueError('Expected Olmo3 YaRN and sliding attention with FP32 inverse frequencies')
+        module.forward = MethodType(_olmo_rotary, module)
+    else:
+        if module.rope_type != 'default' or module.inv_freq.dtype != torch.float32:
+            raise ValueError('Expected default RoPE with FP32 inverse frequencies')
+        module.forward = MethodType(_outer_rotary, module)
